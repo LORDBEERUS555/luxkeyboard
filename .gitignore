@@ -1,0 +1,16 @@
+# Signing material — NEVER commit. The keystore lives only on Mal's VM copy
+# and as a base64 GitHub secret. Losing it means updates can't install over v1.
+*.keystore
+SIGNING.md
+
+# Build output
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+
+# IDE / OS noise
+.idea/
+*.iml
+.DS_Store

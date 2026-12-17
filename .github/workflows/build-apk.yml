@@ -1,0 +1,50 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.LUXKEYBOARD_KEYSTORE }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/luxkeyboard.keystore"
+          echo "Keystore decoded: $(stat -c%s "$RUNNER_TEMP/luxkeyboard.keystore") bytes"
+
+      - name: Build release APK
+        env:
+          LUXKB_STORE_FILE: ${{ runner.temp }}/luxkeyboard.keystore
+          LUXKB_STORE_PASSWORD: ${{ secrets.LUXKEYBOARD_STORE_PASSWORD }}
+          LUXKB_KEY_ALIAS: ${{ secrets.LUXKEYBOARD_KEY_ALIAS }}
+          LUXKB_KEY_PASSWORD: ${{ secrets.LUXKEYBOARD_KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
+
+      - name: Rename APK
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk LuxKeyboard.apk
+          ls -la LuxKeyboard.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuxKeyboard-apk
+          path: LuxKeyboard.apk

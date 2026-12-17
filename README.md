@@ -1,0 +1,42 @@
+# LuxKeyboard
+
+A keyboard built for Mal, by LuxSoftware.
+
+**Big comfy keys** in dark purple, red and black — with a buzz when you tap,
+so you can feel the keys without staring at them. **It learns YOUR words:**
+when you finish a word with a space or a period, it remembers it and offers
+it back in the strip up top next time. It never changes your words for you —
+suggestions are offers, not corrections.
+
+**100% offline.** No internet permission, no accounts, no network, ever.
+Learning happens on the phone only. Password boxes are never learned from.
+
+## What's in v1
+
+1. QWERTY letters with shift (tap once for one capital, double-tap to lock caps)
+2. A symbols + numbers page (tap `?123`), and `ABC` to come back
+3. A **faces page** (tap the little `(ᵔᴥᵔ)` key): tap-to-insert kaomoji like
+   `\(0u0)/`, `¯\_(ツ)_/¯`, `(╯°□°)╯︵ ┻━┻`, `( ͡° ͜ʖ ͡°)`, `(ᵔᴥᵔ)`, `(¬_¬)`,
+   `(ಥ﹏ಥ)` — plus cute ones and glitchy menacing ones. The faces you use most
+   collect in a **Recent** row at the top of the page
+4. Suggestion strip: your learned words first, then completions from a
+   built-in 10,000-word English list
+5. Hold backspace to keep deleting; double-tap space for `. ` like always
+6. Starts shifted at the start of a sentence, because that's just casing
+7. Settings screen: haptics on/off, click sound on/off, key size
+   (Normal / Big comfy), and a list of your learned words with a
+   "forget everything" button
+
+## How to install it (on the phone)
+
+1. Open the **LuxKeyboard.apk** file (it's in Google Drive, in **My APKs**)
+2. Tap **Install** (if the phone asks, allow installs from Drive)
+3. Open the **LuxKeyboard** app — it's a purple keyboard icon
+4. Tap the big button **"1. Turn LuxKeyboard ON"** and flip its switch on
+5. Go back, tap **"2. Make LuxKeyboard your keyboard"**, pick **LuxKeyboard**
+6. Done — it now shows up everywhere you type
+
+## How updates work
+
+Every update is signed with the same LuxKeyboard key, so new versions
+install right over the old one and your learned words stay put.

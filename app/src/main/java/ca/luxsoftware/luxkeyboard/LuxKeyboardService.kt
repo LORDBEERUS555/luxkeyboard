@@ -1,7 +1,12 @@
 package ca.luxsoftware.luxkeyboard
 
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
@@ -9,11 +14,17 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.util.StateSet
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -23,6 +34,11 @@ import android.widget.TextView
 /**
  * LuxKeyboard: big comfy keys, Mal's colours, and a dictionary that learns
  * HIS words. Suggestions are offered, never forced. 100% offline.
+ *
+ * v1.1 feel pass: keys commit on finger-DOWN (v1.0 waited for finger-up via
+ * click listeners), suggestions read a local mirror of the current word
+ * instead of an IPC round-trip per keystroke, suggestion refreshes are
+ * debounced, and prefs are cached instead of re-read per tap.
  */
 class LuxKeyboardService : InputMethodService() {
 
@@ -35,12 +51,16 @@ class LuxKeyboardService : InputMethodService() {
     private val colDim = Color.rgb(178, 157, 217)
     private val colAccent = Color.rgb(229, 56, 59)
 
-    private enum class Page { LETTERS, SYMBOLS, KAOMOJI }
+    private enum class Page { LETTERS, SYMBOLS, KAOMOJI, CLIPBOARD }
     private enum class Shift { OFF, ONE, LOCK }
+
+    private data class KeyTag(val main: Char, val hint: Char?)
 
     private lateinit var builtIn: BuiltInDictionary
     private lateinit var learned: LearnedWords
     private lateinit var kaomojiRecents: KaomojiRecents
+    private lateinit var clipStore: ClipboardStore
+    private var clipboardManager: ClipboardManager? = null
 
     private var root: LinearLayout? = null
     private var pageContainer: LinearLayout? = null
@@ -54,13 +74,48 @@ class LuxKeyboardService : InputMethodService() {
     private var builtKeySize = -1
     private var noLearn = false
 
+    // Cached prefs (refreshed when the keyboard opens — never read per tap).
+    private var prefHaptics = true
+    private var prefSound = false
+
+    // Background photo state.
+    private var bgActive = false
+    private var bgBitmap: Bitmap? = null
+    private var builtBgMtime = Long.MIN_VALUE
+
     private var lastSpaceMs = 0L
     private var lastShiftTapMs = 0L
     private var pendingLearnWord: String? = null
     private var pendingBackspaces = 0
 
-    private val repeatHandler = Handler(Looper.getMainLooper())
+    // Local mirror of the text we have committed. Suggestions read THIS —
+    // no getTextBeforeCursor IPC on the per-keystroke path. It self-heals at
+    // every word boundary; learning still reads the real text (once per word).
+    private val mirror = StringBuilder()
+    private var mirrorKnown = true
+    private val tail = StringBuilder()
+    private var tailKnown = true
+
+    private val uiHandler = Handler(Looper.getMainLooper())
     private var deleteRepeater: Runnable? = null
+    private var pendingSuggest: Runnable? = null
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        captureClip()
+    }
+
+    companion object {
+        // Gboard-style long-press hints. Letters: the directive set, with the
+        // two gaps filled from Gboard's own layout (F %, G &, H -, J +).
+        private val LETTER_HINTS: Map<Char, Char> = mapOf(
+            'a' to '@', 's' to '#', 'd' to '$', 'f' to '%', 'g' to '&',
+            'h' to '-', 'j' to '+', 'k' to '(', 'l' to ')',
+            'z' to '*', 'x' to '"', 'c' to '\'', 'v' to ':', 'b' to ';',
+            'n' to '!', 'm' to '?'
+        )
+        // Symbols printed over the number row, 1..0 in order.
+        private const val NUMBER_HINTS = "%\\|=[]<>{}"
+    }
 
     // ---------- lifecycle ----------
 
@@ -70,6 +125,27 @@ class LuxKeyboardService : InputMethodService() {
         builtIn.loadAsync()
         learned = LearnedWords(this)
         kaomojiRecents = KaomojiRecents(this)
+        clipStore = ClipboardStore(this)
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        try {
+            clipboardManager?.addPrimaryClipChangedListener(clipListener)
+        } catch (e: Exception) {
+            // Clipboard history is a bonus; never let it break the keyboard.
+        }
+        refreshPrefs()
+    }
+
+    override fun onDestroy() {
+        try {
+            clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        } catch (e: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    private fun refreshPrefs() {
+        prefHaptics = Prefs.haptics(this)
+        prefSound = Prefs.sound(this)
     }
 
     override fun onCreateInputView(): View {
@@ -81,8 +157,11 @@ class LuxKeyboardService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        // Rebuild if the key-size setting changed while we were away.
-        if (Prefs.keySize(this) != builtKeySize) {
+        refreshPrefs()
+        // Rebuild if the key-size setting or the background photo changed
+        // while we were away.
+        val bgMtime = KeyboardBg.file(this).let { if (it.exists()) it.lastModified() else Long.MIN_VALUE }
+        if (Prefs.keySize(this) != builtKeySize || bgMtime != builtBgMtime) {
             builtKeySize = Prefs.keySize(this)
             val view = buildKeyboard()
             root = view
@@ -102,17 +181,76 @@ class LuxKeyboardService : InputMethodService() {
         } else {
             Page.LETTERS
         }
+        resetTextTracking()
         showPage(page)
         shift = Shift.OFF
         maybeAutoShift()
         refreshShiftLabels()
-        updateSuggestions()
+        applySuggestions()
     }
 
     override fun onFinishInput() {
         super.onFinishInput()
         learnCurrentWord()
         stopDeleteRepeat()
+        pendingSuggest?.let { uiHandler.removeCallbacks(it) }
+        pendingSuggest = null
+    }
+
+    // ---------- text tracking (local mirror, no IPC) ----------
+
+    private fun resetTextTracking() {
+        mirror.setLength(0)
+        mirrorKnown = true
+        tail.setLength(0)
+        tailKnown = true
+        pendingLearnWord = null
+        pendingBackspaces = 0
+    }
+
+    private fun mirrorAppend(c: Char) {
+        if (!mirrorKnown) {
+            mirror.setLength(0)
+            mirrorKnown = true
+        }
+        mirror.append(c)
+    }
+
+    private fun mirrorClear() {
+        mirror.setLength(0)
+        mirrorKnown = true
+    }
+
+    private fun mirrorDropLast() {
+        if (mirrorKnown && mirror.isNotEmpty()) {
+            mirror.deleteCharAt(mirror.length - 1)
+        } else {
+            mirrorKnown = false
+        }
+    }
+
+    private fun tailAppend(s: String) {
+        if (!tailKnown) {
+            tail.setLength(0)
+            tailKnown = true
+        }
+        tail.append(s)
+        if (tail.length > 16) tail.delete(0, tail.length - 16)
+    }
+
+    private fun tailDropLast() {
+        if (tailKnown && tail.isNotEmpty()) {
+            tail.deleteCharAt(tail.length - 1)
+        } else {
+            tailKnown = false
+        }
+    }
+
+    private fun tailDrop(n: Int) {
+        if (!tailKnown) return
+        val drop = minOf(n, tail.length)
+        tail.delete(tail.length - drop, tail.length)
+        if (drop < n) tailKnown = false
     }
 
     // ---------- view building ----------
@@ -121,9 +259,17 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun keyHeightDp(): Int = if (builtKeySize == 1) 64 else 54
 
+    private fun keyColor(special: Boolean): Int {
+        val base = if (special) colKeySpecial else colKey
+        return if (bgActive) Color.argb(165, Color.red(base), Color.green(base), Color.blue(base)) else base
+    }
+
+    private fun pressedColor(): Int =
+        if (bgActive) Color.argb(215, 179, 18, 46) else colKeyPressed
+
     private fun keyBackground(normal: Int): StateListDrawable {
         val pressed = GradientDrawable().apply {
-            setColor(colKeyPressed)
+            setColor(pressedColor())
             cornerRadius = dp(9).toFloat()
         }
         val normalD = GradientDrawable().apply {
@@ -136,12 +282,24 @@ class LuxKeyboardService : InputMethodService() {
         }
     }
 
-    private fun makeKey(
-        label: String,
+    /** Main label with a small Gboard-style hint printed under it. */
+    private fun hintLabel(main: String, hint: Char?): CharSequence {
+        if (hint == null) return main
+        val sb = SpannableStringBuilder(main)
+        sb.append('\n')
+        val start = sb.length
+        sb.append(hint.toString())
+        sb.setSpan(RelativeSizeSpan(0.52f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(ForegroundColorSpan(colDim), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return sb
+    }
+
+    private fun baseButton(
+        label: CharSequence,
         weight: Float,
         special: Boolean = false,
         textSizeSp: Float = 20f,
-        onClick: (View) -> Unit
+        heightDp: Int = keyHeightDp()
     ): Button {
         val b = Button(this)
         b.text = label
@@ -149,21 +307,70 @@ class LuxKeyboardService : InputMethodService() {
         b.textSize = textSizeSp
         b.setTextColor(colText)
         b.setPadding(0, 0, 0, 0)
-        b.background = keyBackground(if (special) colKeySpecial else colKey)
-        val lp = LinearLayout.LayoutParams(0, dp(keyHeightDp()), weight)
+        b.minWidth = 0
+        b.minHeight = 0
+        b.minimumWidth = 0
+        b.minimumHeight = 0
+        b.isFocusable = false
+        b.isFocusableInTouchMode = false
+        b.stateListAnimator = null
+        if (bgActive) b.setShadowLayer(dp(2).toFloat(), 0f, 0f, Color.BLACK)
+        b.background = keyBackground(keyColor(special))
+        val lp = LinearLayout.LayoutParams(0, dp(heightDp), weight)
         lp.setMargins(dp(3), dp(4), dp(3), dp(4))
         b.layoutParams = lp
-        b.setOnClickListener { v ->
-            feedback(v)
-            onClick(v)
+        return b
+    }
+
+    /**
+     * A typing key: commits on finger-DOWN (not up), feedback instantly, and
+     * an optional long-press action that fires while the finger is still
+     * down (used for the printed hint symbols).
+     */
+    private fun makeKey(
+        label: CharSequence,
+        weight: Float,
+        special: Boolean = false,
+        textSizeSp: Float = 20f,
+        heightDp: Int = keyHeightDp(),
+        onDown: () -> Unit,
+        onLongPress: (() -> Unit)? = null
+    ): Button {
+        val b = baseButton(label, weight, special, textSizeSp, heightDp)
+        var longFired = false
+        var pendingLong: Runnable? = null
+        b.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    longFired = false
+                    feedback(v)
+                    if (onLongPress != null) {
+                        val r = Runnable {
+                            longFired = true
+                            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            onLongPress()
+                        }
+                        pendingLong = r
+                        uiHandler.postDelayed(r, 320)
+                    }
+                    onDown()
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    pendingLong?.let { uiHandler.removeCallbacks(it) }
+                    pendingLong = null
+                    v.isPressed = false
+                    true
+                }
+                else -> false
+            }
         }
         return b
     }
 
     private fun makeDeleteKey(weight: Float): Button {
-        val b = makeKey("⌫", weight, special = true) { }
-        // Replace the plain click with press-and-hold repeating delete.
-        b.setOnClickListener(null)
+        val b = baseButton("⌫", weight, special = true)
         b.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -173,11 +380,11 @@ class LuxKeyboardService : InputMethodService() {
                     val r = object : Runnable {
                         override fun run() {
                             doBackspace()
-                            repeatHandler.postDelayed(this, 50)
+                            uiHandler.postDelayed(this, 50)
                         }
                     }
                     deleteRepeater = r
-                    repeatHandler.postDelayed(r, 400)
+                    uiHandler.postDelayed(r, 400)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -192,7 +399,7 @@ class LuxKeyboardService : InputMethodService() {
     }
 
     private fun stopDeleteRepeat() {
-        deleteRepeater?.let { repeatHandler.removeCallbacks(it) }
+        deleteRepeater?.let { uiHandler.removeCallbacks(it) }
         deleteRepeater = null
     }
 
@@ -206,12 +413,53 @@ class LuxKeyboardService : InputMethodService() {
         return row
     }
 
+    private fun loadBackground() {
+        val f = KeyboardBg.file(this)
+        if (!f.exists()) {
+            bgBitmap = null
+            bgActive = false
+            builtBgMtime = Long.MIN_VALUE
+            return
+        }
+        builtBgMtime = f.lastModified()
+        if (bgBitmap == null) {
+            bgBitmap = try {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                BitmapFactory.decodeFile(f.absolutePath, opts)
+            } catch (e: Exception) {
+                null
+            }
+        }
+        bgActive = bgBitmap != null
+    }
+
     private fun buildKeyboard(): LinearLayout {
         letterButtons = mutableListOf()
+        loadBackground()
         val board = LinearLayout(this)
         board.orientation = LinearLayout.VERTICAL
-        board.setBackgroundColor(colBoard)
+        val bmp = bgBitmap
+        if (bgActive && bmp != null) {
+            board.background = BitmapDrawable(resources, bmp)
+        } else {
+            board.setBackgroundColor(colBoard)
+        }
         board.setPadding(dp(4), dp(6), dp(4), dp(8))
+
+        // Toolbar row (Gboard-style, working functions only): clipboard,
+        // kaomoji, voice input, hide keyboard, settings.
+        val toolbar = LinearLayout(this)
+        toolbar.orientation = LinearLayout.HORIZONTAL
+        toolbar.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        )
+        if (bgActive) toolbar.setBackgroundColor(Color.argb(130, 13, 5, 24))
+        toolbar.addView(makeKey("📋", 1f, special = true, textSizeSp = 17f, heightDp = 36, onDown = { showPage(Page.CLIPBOARD) }))
+        toolbar.addView(makeKey("(ᵔᴥᵔ)", 1f, special = true, textSizeSp = 14f, heightDp = 36, onDown = { showPage(Page.KAOMOJI) }))
+        toolbar.addView(makeKey("🎤", 1f, special = true, textSizeSp = 17f, heightDp = 36, onDown = { tapVoice() }))
+        toolbar.addView(makeKey("⌄", 1f, special = true, textSizeSp = 18f, heightDp = 36, onDown = { requestHideSelf(0) }))
+        toolbar.addView(makeKey("⚙", 1f, special = true, textSizeSp = 17f, heightDp = 36, onDown = { openSettings() }))
+        board.addView(toolbar)
 
         // Suggestion strip: his learned words first, then built-in completions.
         val strip = LinearLayout(this)
@@ -219,6 +467,7 @@ class LuxKeyboardService : InputMethodService() {
         strip.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
         )
+        if (bgActive) strip.setBackgroundColor(Color.argb(130, 13, 5, 24))
         val sBtns = ArrayList<Button>()
         for (i in 0 until 3) {
             val b = Button(this)
@@ -226,6 +475,11 @@ class LuxKeyboardService : InputMethodService() {
             b.textSize = 17f
             b.setTextColor(colDim)
             b.background = null
+            b.minWidth = 0
+            b.minHeight = 0
+            b.minimumWidth = 0
+            b.minimumHeight = 0
+            b.stateListAnimator = null
             val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             b.layoutParams = lp
             b.setOnClickListener { v ->
@@ -260,19 +514,47 @@ class LuxKeyboardService : InputMethodService() {
             Page.LETTERS -> buildLettersPage(container)
             Page.SYMBOLS -> buildSymbolsPage(container)
             Page.KAOMOJI -> buildKaomojiPage(container)
+            Page.CLIPBOARD -> buildClipboardPage(container)
         }
         refreshShiftLabels()
-        updateSuggestions()
+        applySuggestions()
     }
 
     private fun letterKey(ch: Char): Button {
-        val b = makeKey(ch.toString(), 1f) { commitLetter(ch) }
-        b.tag = ch
+        val hint = LETTER_HINTS[ch]
+        val b = makeKey(
+            hintLabel(ch.toString(), hint), 1f,
+            onDown = { commitLetter(ch) },
+            onLongPress = if (hint != null) {
+                { replaceLastWith(hint.toString()) }
+            } else null
+        )
+        b.tag = KeyTag(ch, hint)
         letterButtons.add(b)
         return b
     }
 
+    private fun numberRow(): LinearLayout {
+        val keys = ArrayList<View>()
+        val digits = "1234567890"
+        for (i in digits.indices) {
+            val d = digits[i]
+            val hint = NUMBER_HINTS[i]
+            keys.add(
+                makeKey(
+                    hintLabel(d.toString(), hint), 1f,
+                    textSizeSp = 17f, heightDp = 48,
+                    onDown = { commitRaw(d.toString()) },
+                    onLongPress = { replaceLastWith(hint.toString()) }
+                )
+            )
+        }
+        return rowOf(*keys.toTypedArray())
+    }
+
     private fun buildLettersPage(container: LinearLayout) {
+        container.addView(numberRow())
+
         val row1 = "qwertyuiop".map { letterKey(it) }.toTypedArray()
         container.addView(rowOf(*row1))
 
@@ -291,7 +573,7 @@ class LuxKeyboardService : InputMethodService() {
         row2pad.addView(rightSpacer)
         container.addView(row2pad)
 
-        val shiftB = makeKey("⇧", 1.5f, special = true) { tapShift() }
+        val shiftB = makeKey("⇧", 1.5f, special = true, onDown = { tapShift() })
         shiftButton = shiftB
         val row3 = ArrayList<View>()
         row3.add(shiftB)
@@ -301,42 +583,42 @@ class LuxKeyboardService : InputMethodService() {
 
         container.addView(
             rowOf(
-                makeKey("?123", 1.4f, special = true, textSizeSp = 16f) { showPage(Page.SYMBOLS) },
-                makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f) { showPage(Page.KAOMOJI) },
-                makeKey(",", 0.8f) { commitSeparator(",") },
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f) { tapSpace() },
-                makeKey(".", 0.8f) { commitSeparator(".") },
-                makeKey("⏎", 1.4f, special = true) { tapEnter() }
+                makeKey("?123", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.SYMBOLS) }),
+                makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f, onDown = { showPage(Page.KAOMOJI) }),
+                makeKey(",", 0.8f, onDown = { commitSeparator(",") }),
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
+                makeKey(".", 0.8f, onDown = { commitSeparator(".") }),
+                makeKey("⏎", 1.4f, special = true, onDown = { tapEnter() })
             )
         )
     }
 
     private fun buildSymbolsPage(container: LinearLayout) {
         val digits = "1234567890".map { ch ->
-            makeKey(ch.toString(), 1f) { v -> commitRaw(ch.toString()) }
+            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) })
         }.toTypedArray()
         container.addView(rowOf(*digits))
 
         val symRow2 = "@#\$%&*+-()".map { ch ->
-            makeKey(ch.toString(), 1f) { commitRaw(ch.toString()) }
+            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) })
         }.toTypedArray()
         container.addView(rowOf(*symRow2))
 
         val row3 = ArrayList<View>()
         for (ch in listOf('!', '"', '\'', ':', ';', '/', '?')) {
-            row3.add(makeKey(ch.toString(), 1f) { commitRaw(ch.toString()) })
+            row3.add(makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }))
         }
         row3.add(makeDeleteKey(1.5f))
         container.addView(rowOf(*row3.toTypedArray()))
 
         container.addView(
             rowOf(
-                makeKey("ABC", 1.4f, special = true, textSizeSp = 16f) { showPage(Page.LETTERS) },
-                makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f) { showPage(Page.KAOMOJI) },
-                makeKey(",", 0.8f) { commitRaw(",") },
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f) { tapSpace() },
-                makeKey(".", 0.8f) { commitRaw(".") },
-                makeKey("⏎", 1.4f, special = true) { tapEnter() }
+                makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
+                makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f, onDown = { showPage(Page.KAOMOJI) }),
+                makeKey(",", 0.8f, onDown = { commitRaw(",") }),
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
+                makeKey(".", 0.8f, onDown = { commitRaw(".") }),
+                makeKey("⏎", 1.4f, special = true, onDown = { tapEnter() })
             )
         )
     }
@@ -376,7 +658,7 @@ class LuxKeyboardService : InputMethodService() {
             for (j in 0 until 2) {
                 if (i + j < faces.size) {
                     val face = faces[i + j]
-                    rowFaces.add(makeKey(face, 1f, textSizeSp = 17f) { insertKaomoji(face) })
+                    rowFaces.add(makeKey(face, 1f, textSizeSp = 17f, onDown = { insertKaomoji(face) }))
                 }
             }
             grid.addView(rowOf(*rowFaces.toTypedArray()))
@@ -387,8 +669,8 @@ class LuxKeyboardService : InputMethodService() {
 
         container.addView(
             rowOf(
-                makeKey("ABC", 1.4f, special = true, textSizeSp = 16f) { showPage(Page.LETTERS) },
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f) { tapSpace() },
+                makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
                 makeDeleteKey(1.5f)
             )
         )
@@ -407,7 +689,7 @@ class LuxKeyboardService : InputMethodService() {
             return
         }
         for (face in list) {
-            val b = makeKey(face, 0f, textSizeSp = 16f) { insertKaomoji(face) }
+            val b = makeKey(face, 0f, textSizeSp = 16f, onDown = { insertKaomoji(face) })
             val lp = b.layoutParams as LinearLayout.LayoutParams
             lp.width = LinearLayout.LayoutParams.WRAP_CONTENT
             b.minWidth = dp(64)
@@ -416,13 +698,115 @@ class LuxKeyboardService : InputMethodService() {
         }
     }
 
+    // ---------- clipboard ----------
+
+    private fun captureClip() {
+        try {
+            val cm = clipboardManager ?: return
+            val clip = cm.primaryClip ?: return
+            if (clip.itemCount == 0) return
+            val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return
+            if (text.isNotBlank()) clipStore.add(text)
+        } catch (e: Exception) {
+            // Android may withhold the clip; the page re-reads on open anyway.
+        }
+    }
+
+    private fun buildClipboardPage(container: LinearLayout) {
+        captureClip()
+        val label = TextView(this)
+        label.text = "CLIPBOARD — tap a clip to paste it"
+        label.setTextColor(colDim)
+        label.textSize = 12f
+        label.setPadding(dp(6), dp(4), 0, dp(2))
+        container.addView(label)
+
+        val clips = clipStore.get()
+        if (clips.isEmpty()) {
+            val t = TextView(this)
+            t.text = "  nothing copied yet — copy something and it will show up here"
+            t.setTextColor(colDim)
+            t.textSize = 14f
+            t.setPadding(dp(6), dp(10), dp(6), dp(10))
+            container.addView(t)
+        } else {
+            val scroll = ScrollView(this)
+            scroll.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(keyHeightDp() * 3 + 24)
+            )
+            val listCol = LinearLayout(this)
+            listCol.orientation = LinearLayout.VERTICAL
+            for (clip in clips) {
+                val b = baseButton(
+                    clip.replace('\n', ' ').take(80), 1f,
+                    textSizeSp = 15f, heightDp = 50
+                )
+                b.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                b.setPadding(dp(12), 0, dp(12), 0)
+                b.setOnClickListener { v ->
+                    feedback(v)
+                    insertClip(clip)
+                }
+                listCol.addView(b)
+            }
+            scroll.addView(listCol)
+            container.addView(scroll)
+        }
+
+        container.addView(
+            rowOf(
+                makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
+                makeDeleteKey(1.5f)
+            )
+        )
+    }
+
+    private fun insertClip(text: String) {
+        val ic = currentInputConnection ?: return
+        pendingLearnWord = null
+        ic.commitText(text, 1)
+        tailAppend(text)
+        mirrorClear()
+        scheduleSuggestions()
+    }
+
+    // ---------- toolbar actions ----------
+
+    private fun tapVoice() {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+            val voice = imm.enabledInputMethodList.firstOrNull {
+                it.id.lowercase().contains("voice") ||
+                    it.packageName.lowercase().contains("voicesearch")
+            }
+            if (voice != null) {
+                @Suppress("DEPRECATION")
+                switchInputMethod(voice.id)
+            } else {
+                imm.showInputMethodPicker()
+            }
+        } catch (e: Exception) {
+            // Voice is a hop to the system voice keyboard; never crash over it.
+        }
+    }
+
+    private fun openSettings() {
+        try {
+            val intent = Intent(this, SettingsActivity::class.java)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (e: Exception) {
+        }
+    }
+
     // ---------- typing ----------
 
     private fun feedback(v: View) {
-        if (Prefs.haptics(this)) {
+        if (prefHaptics) {
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         }
-        if (Prefs.sound(this)) {
+        if (prefSound) {
             val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             am?.playSoundEffect(AudioManager.FX_KEY_CLICK)
         }
@@ -432,7 +816,13 @@ class LuxKeyboardService : InputMethodService() {
         val ic = currentInputConnection ?: return
         pendingLearnWord = null
         ic.commitText(s, 1)
-        updateSuggestions()
+        tailAppend(s)
+        if (s.length == 1 && (s[0].isLetter() || s[0] == '\'')) {
+            mirrorAppend(s[0])
+        } else {
+            mirrorClear()
+        }
+        scheduleSuggestions()
     }
 
     private fun commitLetter(ch: Char) {
@@ -440,11 +830,30 @@ class LuxKeyboardService : InputMethodService() {
         pendingLearnWord = null
         val out = if (shift != Shift.OFF) ch.uppercaseChar() else ch
         ic.commitText(out.toString(), 1)
+        mirrorAppend(out)
+        tailAppend(out.toString())
         if (shift == Shift.ONE) {
             shift = Shift.OFF
             refreshShiftLabels()
         }
-        updateSuggestions()
+        scheduleSuggestions()
+    }
+
+    /** Long-press on a hinted key: swap the just-typed character for the hint symbol. */
+    private fun replaceLastWith(s: String) {
+        val ic = currentInputConnection ?: return
+        pendingLearnWord = null
+        ic.deleteSurroundingText(1, 0)
+        mirrorDropLast()
+        tailDropLast()
+        ic.commitText(s, 1)
+        tailAppend(s)
+        if (s.length == 1 && (s[0].isLetter() || s[0] == '\'')) {
+            mirrorAppend(s[0])
+        } else {
+            mirrorClear()
+        }
+        scheduleSuggestions()
     }
 
     /** Space and sentence punctuation: the moment a finished word gets learned. */
@@ -452,34 +861,42 @@ class LuxKeyboardService : InputMethodService() {
         val ic = currentInputConnection ?: return
         learnCurrentWord()
         ic.commitText(sep, 1)
+        tailAppend(sep)
+        mirrorClear()
         maybeAutoShift()
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
     private fun tapSpace() {
         val ic = currentInputConnection ?: return
         val now = System.currentTimeMillis()
-        val before = ic.getTextBeforeCursor(2, 0)?.toString()
-        if (before != null && before.length == 2 && before[1] == ' ' &&
-            before[0].isLetterOrDigit() && now - lastSpaceMs < 400
+        val tailStr = if (tailKnown) tail.toString() else ""
+        if (tailStr.length >= 2 && tailStr[tailStr.length - 1] == ' ' &&
+            tailStr[tailStr.length - 2].isLetterOrDigit() && now - lastSpaceMs < 400
         ) {
             // Double-tap space -> ". " like every keyboard he has ever used.
             ic.deleteSurroundingText(1, 0)
+            tailDropLast()
             ic.commitText(". ", 1)
+            tailAppend(". ")
+            mirrorClear()
             pendingLearnWord = null
         } else {
             learnCurrentWord()
             ic.commitText(" ", 1)
+            tailAppend(" ")
+            mirrorClear()
         }
         lastSpaceMs = now
         maybeAutoShift()
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
     private fun tapEnter() {
         val ic = currentInputConnection ?: return
         learnCurrentWord()
         pendingLearnWord = null
+        mirrorClear()
         val info = currentInputEditorInfo
         val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
         val noEnterAction = (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
@@ -488,15 +905,19 @@ class LuxKeyboardService : InputMethodService() {
                 action == EditorInfo.IME_ACTION_NEXT)
         ) {
             ic.performEditorAction(action)
+            tailAppend("\n")
         } else {
             ic.commitText("\n", 1)
+            tailAppend("\n")
         }
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
     private fun doBackspace() {
         val ic = currentInputConnection ?: return
         ic.deleteSurroundingText(1, 0)
+        mirrorDropLast()
+        tailDropLast()
         // If he immediately deletes a word he just finished, all the way, un-learn it:
         // he didn't keep it, so it shouldn't come back as a suggestion.
         val pending = pendingLearnWord
@@ -508,7 +929,7 @@ class LuxKeyboardService : InputMethodService() {
                 pendingBackspaces = 0
             }
         }
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
     private fun tapShift() {
@@ -520,14 +941,15 @@ class LuxKeyboardService : InputMethodService() {
         }
         lastShiftTapMs = now
         refreshShiftLabels()
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
     private fun refreshShiftLabels() {
         val upper = shift != Shift.OFF
         for (b in letterButtons) {
-            val ch = b.tag as? Char ?: continue
-            b.text = (if (upper) ch.uppercaseChar() else ch).toString()
+            val tag = b.tag as? KeyTag ?: continue
+            val shown = if (upper) tag.main.uppercaseChar() else tag.main
+            b.text = hintLabel(shown.toString(), tag.hint)
         }
         shiftButton?.text = if (shift == Shift.LOCK) "⇪" else "⇧"
         shiftButton?.setTextColor(if (shift == Shift.OFF) colText else colAccent)
@@ -535,9 +957,8 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun maybeAutoShift() {
         if (shift != Shift.OFF) return
-        val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(8, 0)?.toString() ?: ""
-        val t = before.trimEnd()
+        if (!tailKnown) return
+        val t = tail.toString().trimEnd()
         if (t.isEmpty() || t.last() == '.' || t.last() == '!' || t.last() == '?') {
             shift = Shift.ONE
             refreshShiftLabels()
@@ -548,14 +969,17 @@ class LuxKeyboardService : InputMethodService() {
         val ic = currentInputConnection ?: return
         pendingLearnWord = null
         ic.commitText(face, 1)
+        tailAppend(face)
+        mirrorClear()
         kaomojiRecents.add(face)
         refreshRecentsRow()
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
     // ---------- words & suggestions ----------
 
-    private fun currentWord(): String {
+    /** Real text read (IPC) — used ONLY at word boundaries for learning, never per keystroke. */
+    private fun currentWordFromEditor(): String {
         val ic = currentInputConnection ?: return ""
         val before = ic.getTextBeforeCursor(64, 0)?.toString() ?: return ""
         var i = before.length
@@ -565,7 +989,7 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun learnCurrentWord() {
         if (noLearn) return
-        val w = currentWord()
+        val w = currentWordFromEditor()
         if (w.length >= 2 && w.any { it.isLetter() }) {
             val key = w.lowercase()
             learned.learn(key)
@@ -576,23 +1000,35 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun tapSuggestion(word: String) {
         val ic = currentInputConnection ?: return
-        val w = currentWord()
-        if (w.isNotEmpty()) ic.deleteSurroundingText(w.length, 0)
+        val w = if (mirrorKnown) mirror.toString() else currentWordFromEditor()
+        if (w.isNotEmpty()) {
+            ic.deleteSurroundingText(w.length, 0)
+            tailDrop(w.length)
+        }
         ic.commitText(word, 1)
+        tailAppend(word)
+        mirror.setLength(0)
+        mirror.append(word)
+        mirrorKnown = true
         pendingLearnWord = null
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
-    private fun updateSuggestions() {
+    /** Debounced: a burst of fast typing coalesces into one strip update. */
+    private fun scheduleSuggestions() {
+        pendingSuggest?.let { uiHandler.removeCallbacks(it) }
+        val r = Runnable { applySuggestions() }
+        pendingSuggest = r
+        uiHandler.postDelayed(r, 30)
+    }
+
+    private fun applySuggestions() {
         if (suggestionButtons.isEmpty()) return
         if (noLearn) {
-            for (b in suggestionButtons) {
-                b.text = ""
-                b.isEnabled = false
-            }
+            for (b in suggestionButtons) setSuggestion(b, "", false)
             return
         }
-        val word = currentWord()
+        val word = if (mirrorKnown) mirror.toString() else ""
         val suggestions: List<String> = if (word.isEmpty()) {
             learned.top(3)
         } else {
@@ -607,10 +1043,15 @@ class LuxKeyboardService : InputMethodService() {
             }
         }
         for (i in suggestionButtons.indices) {
-            val b = suggestionButtons[i]
             val s = suggestions.getOrNull(i) ?: ""
-            b.text = s
-            b.isEnabled = s.isNotEmpty()
+            setSuggestion(suggestionButtons[i], s, s.isNotEmpty())
         }
+    }
+
+    private fun setSuggestion(b: Button, text: String, enabled: Boolean) {
+        // Only touch the view when something actually changed — setting text
+        // on every keystroke was a layout pass per tap in v1.0.
+        if (b.text.toString() != text) b.text = text
+        if (b.isEnabled != enabled) b.isEnabled = enabled
     }
 }

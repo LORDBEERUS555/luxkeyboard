@@ -11,6 +11,16 @@ suggestions are offers, not corrections.
 **100% offline.** No internet permission, no accounts, no network, ever.
 Learning happens on the phone only. Password boxes are never learned from.
 
+## What's new in v1.1
+
+Faster keys (letters land on finger-down, suggestions no longer wait on the
+app you're typing in, learned words save in the background — all v1.0 words
+kept), a Gboard-style layout (toolbar row with clipboard / kaomoji / voice /
+hide / settings, an always-there number row, long-press symbol hints printed
+on the keys), a clipboard page with your last 10 copies, and an optional
+background photo behind see-through keys (Settings → Pick a background
+photo). Full plain-words list: `release-notes-v1.1.md`.
+
 ## What's in v1
 
 1. QWERTY letters with shift (tap once for one capital, double-tap to lock caps)

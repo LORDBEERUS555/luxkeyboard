@@ -28,6 +28,11 @@ class SettingsActivity : Activity() {
 
     private lateinit var learned: LearnedWords
     private var learnedListView: TextView? = null
+    private var bgStateView: TextView? = null
+
+    companion object {
+        private const val REQ_PICK_BG = 42
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -120,6 +125,32 @@ class SettingsActivity : Activity() {
         }
         col.addView(sizeGroup)
 
+        col.addView(label("Background photo:"))
+        val bgState = label("", 14f, colDim)
+        bgStateView = bgState
+        col.addView(bgState)
+        refreshBgState()
+        col.addView(bigButton("Pick a background photo") {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_PICK_BG)
+        })
+        col.addView(bigButton("Remove background photo") {
+            KeyboardBg.clear(this)
+            refreshBgState()
+        })
+        col.addView(
+            label(
+                "Your photo sits behind the keys and the keys go see-through " +
+                    "over it — like your other keyboard. The photo is copied " +
+                    "into the app on this phone only.",
+                13f, colDim
+            )
+        )
+
         col.addView(label("Words LuxKeyboard has learned for you:"))
         val listView = TextView(this)
         listView.textSize = 15f
@@ -147,6 +178,31 @@ class SettingsActivity : Activity() {
         scroll.setBackgroundColor(colBg)
         scroll.addView(col)
         setContentView(scroll)
+    }
+
+    @Deprecated("Still the simplest route for a single photo pick")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK_BG || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        try {
+            contentResolver.openInputStream(uri)?.use { input ->
+                KeyboardBg.file(this).outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        } catch (e: Exception) {
+            // A failed copy just leaves the old background (or none) in place.
+        }
+        refreshBgState()
+    }
+
+    private fun refreshBgState() {
+        bgStateView?.text = if (KeyboardBg.exists(this)) {
+            "Right now: your photo is the keyboard background."
+        } else {
+            "Right now: plain dark purple, no photo."
+        }
     }
 
     private fun refreshLearnedList() {

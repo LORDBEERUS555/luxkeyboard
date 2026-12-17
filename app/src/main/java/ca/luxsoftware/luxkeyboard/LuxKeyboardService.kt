@@ -686,9 +686,9 @@ class LuxKeyboardService : InputMethodService() {
         // It is a makeKey with no face and no gesture-strip guard; its
         // swipe tracking undoes the space if the stroke turns out to be
         // the home gesture.
-        val strip = LinearLayout(this)
-        strip.orientation = LinearLayout.HORIZONTAL
-        strip.layoutParams = LinearLayout.LayoutParams(
+        val spaceStrip = LinearLayout(this)
+        spaceStrip.orientation = LinearLayout.HORIZONTAL
+        spaceStrip.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(16)
         )
         val leftSpacer = View(this)
@@ -705,11 +705,11 @@ class LuxKeyboardService : InputMethodService() {
         val stripLp = stripSpace.layoutParams as LinearLayout.LayoutParams
         stripLp.height = LinearLayout.LayoutParams.MATCH_PARENT
         stripLp.setMargins(0, 0, 0, 0)
-        strip.addView(leftSpacer)
-        strip.addView(stripSpace)
-        strip.addView(rightSpacer)
-        board.addView(strip)
-        stripRow = strip
+        spaceStrip.addView(leftSpacer)
+        spaceStrip.addView(stripSpace)
+        spaceStrip.addView(rightSpacer)
+        board.addView(spaceStrip)
+        stripRow = spaceStrip
         stripLeft = leftSpacer
         stripRight = rightSpacer
         updateStripHeight()

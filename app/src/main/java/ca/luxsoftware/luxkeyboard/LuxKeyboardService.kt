@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
@@ -73,6 +74,20 @@ import kotlin.math.roundToInt
  * input session, and never captures password fields) and a spacebar
  * trackpad (hold the spacebar, slide to walk the cursor; the space the
  * hold started with is taken back, and releasing ends the mode).
+ *
+ * v1.4 gap pass (Mal, on v1.3: "I keep missing some of the letters
+ * because there's gaps"): the keys are DRAWN as separate rounded tiles
+ * with dark gaps between them, and a button's touch area used to be
+ * exactly its drawn tile — a thumb landing in a gap, or in the dead
+ * corners beside the indented A-row, typed nothing. The letters and
+ * symbols pages now live in a TiledKeyContainer whose TOUCH areas tile
+ * the whole board seamlessly (each key's hit rect grows to the midpoint
+ * of the gap on every side; edge keys grow to the board's edges) while
+ * the drawn tiles keep their gaps and rounded corners. The container
+ * forwards each pointer its own event stream, translated into the hit
+ * key's local coordinates, so the stroke tracking, popups, long-press
+ * hints, space annex and trackpad all behave exactly as before — a gap
+ * tap simply IS a tap on the nearest key.
  */
 class LuxKeyboardService : InputMethodService() {
 
@@ -246,6 +261,228 @@ class LuxKeyboardService : InputMethodService() {
             block()
             val d = SystemClock.uptimeMillis() - t
             if (d >= 2) Log.d("LuxKB-Perf", "$tag took $d ms")
+        }
+    }
+
+    // ---------- gapless touch tiling (v1.4) ----------
+
+    /**
+     * One key's tiled hit area: [hit] is in TiledKeyContainer coords;
+     * [left]/[top] are the key's own top-left in the same coords, used
+     * to translate forwarded events into the key's local space.
+     */
+    private data class KeyTile(val view: View, val hit: RectF, val left: Int, val top: Int)
+
+    /**
+     * Root of the letters and symbols pages: a vertical stack of key
+     * rows whose TOUCH areas tile the whole board with no gaps, even
+     * though the keys are still DRAWN as separate rounded tiles with
+     * dark gaps between them. The look stays; the gaps just can't eat
+     * taps any more.
+     *
+     * How: this container never lets its rows see a raw event. It keeps
+     * each gesture for itself, works out which key each pointer belongs
+     * to from the tiled hit rects (every key's rect grows to the
+     * midpoint of the gap on all four sides; edge keys grow to the
+     * board's left/right edges, so the dead corners beside the indented
+     * A-row and at the Z-row ends belong to A/L and Shift/Delete), and
+     * forwards each pointer its own single-pointer event stream —
+     * DOWN/MOVE/UP/CANCEL translated into the key's local coordinates —
+     * into the key's existing dispatchTouchEvent. Every behaviour built
+     * on those listeners rides along untouched: v1.2 stroke tracking +
+     * swipe-cancel, v1.3 popups (anchored to the key actually hit, since
+     * the key itself is a normally laid-out view), long-press hints, the
+     * , / . space annex (its onDownAt gets true key-local x, slightly
+     * out of range for gap taps — which is exactly how a gap tap beside
+     * the spacebar still reads as "inner edge = space"), and the
+     * spacebar trackpad (its anchor/slide coords are key-local and
+     * self-consistent within the forwarded stream).
+     *
+     * The gesture-strip guard the keys apply via rawY is applied here
+     * instead, in real screen coords (getLocationOnScreen + local y),
+     * because forwarded events are re-based to key-local. The strip row
+     * under the board is not in this container and keeps its own
+     * unguarded handling, as before.
+     *
+     * The kaomoji and clipboard pages do NOT come through here: their
+     * scroll-safe tap keys and click rows keep the stock dispatch.
+     */
+    private inner class TiledKeyContainer(context: Context) : LinearLayout(context) {
+        private var tiles: List<KeyTile> = emptyList()
+        private val owners = HashMap<Int, KeyTile>()
+        private var streamOwned = false
+
+        init {
+            orientation = VERTICAL
+            layoutParams = LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        /** (Re)build the tiled hit rects from the laid-out keys. */
+        private fun buildTiles() {
+            val found = ArrayList<KeyTile>()
+            val bands = ArrayList<View>()
+            for (i in 0 until childCount) bands.add(getChildAt(i))
+            for (bi in bands.indices) {
+                val band = bands[bi]
+                val tileTop = if (bi == 0) 0f else
+                    (bands[bi - 1].bottom + band.top) / 2f
+                val tileBottom = if (bi == bands.size - 1) height.toFloat() else
+                    (band.bottom + bands[bi + 1].top) / 2f
+                val keys = ArrayList<Pair<View, IntArray>>()
+                collectKeys(band, keys)
+                keys.sortBy { it.second[0] }
+                for (ki in keys.indices) {
+                    val (view, pos) = keys[ki]
+                    val left = pos[0]
+                    val top = pos[1]
+                    val right = pos[2]
+                    val tileLeft = if (ki == 0) 0f else
+                        (keys[ki - 1].second[2] + left) / 2f
+                    val tileRight = if (ki == keys.size - 1) width.toFloat() else
+                        (right + keys[ki + 1].second[0]) / 2f
+                    found.add(KeyTile(view, RectF(tileLeft, tileTop, tileRight, tileBottom), left, top))
+                }
+            }
+            tiles = found
+        }
+
+        /** All descendant Buttons of [v]; each entry is the button plus
+         *  its [left, top, right] in container coordinates. */
+        private fun collectKeys(v: View, out: ArrayList<Pair<View, IntArray>>) {
+            if (v is Button) {
+                var l = 0
+                var t = 0
+                var cur: View? = v
+                while (cur != null && cur !== this) {
+                    l += cur.left
+                    t += cur.top
+                    cur = cur.parent as? View
+                }
+                out.add(v to intArrayOf(l, t, l + v.width))
+                return
+            }
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) collectKeys(v.getChildAt(i), out)
+            }
+        }
+
+        private fun tileAt(x: Float, y: Float): KeyTile? {
+            val cx = x.coerceIn(0f, maxOf(0f, width - 1f))
+            val cy = y.coerceIn(0f, maxOf(0f, height - 1f))
+            return tiles.firstOrNull { it.hit.contains(cx, cy) }
+        }
+
+        /**
+         * True when the touch begins inside the system gesture strip —
+         * the same guard the keys apply via rawY, done here in screen
+         * coords because forwarded events are re-based to key-local.
+         */
+        private fun inGestureStrip(y: Float): Boolean {
+            if (navInsetPx <= 0) return false
+            val loc = IntArray(2)
+            getLocationOnScreen(loc)
+            return loc[1] + y >= resources.displayMetrics.heightPixels - navInsetPx
+        }
+
+        private fun forward(tile: KeyTile, action: Int, x: Float, y: Float, src: MotionEvent) {
+            val e = MotionEvent.obtain(
+                src.downTime, src.eventTime, action,
+                x - tile.left, y - tile.top, src.metaState
+            )
+            try {
+                tile.view.dispatchTouchEvent(e)
+            } catch (ex: Exception) {
+                // A key removed mid-gesture (a page switch on another
+                // finger's tap) must never take the board down with it.
+            } finally {
+                e.recycle()
+            }
+        }
+
+        /**
+         * Assign one going-down pointer to its key and forward the DOWN.
+         * Returns false only when no tile claims the point (the caller
+         * then falls back to stock dispatch); a pointer swallowed by the
+         * gesture-strip guard, or dropped because its key is already
+         * busy with another finger, still counts as handled.
+         */
+        private fun assignPointer(ev: MotionEvent, index: Int): Boolean {
+            val id = ev.getPointerId(index)
+            val x = ev.getX(index)
+            val y = ev.getY(index)
+            if (inGestureStrip(y)) return true
+            val tile = tileAt(x, y) ?: return false
+            if (owners.values.any { it.view === tile.view }) return true
+            owners[id] = tile
+            forward(tile, MotionEvent.ACTION_DOWN, x, y, ev)
+            return true
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    owners.clear()
+                    streamOwned = false
+                    if (width == 0 || height == 0) return super.dispatchTouchEvent(ev)
+                    buildTiles()
+                    if (tiles.isEmpty()) return super.dispatchTouchEvent(ev)
+                    if (!assignPointer(ev, 0)) return super.dispatchTouchEvent(ev)
+                    streamOwned = true
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (!streamOwned) return super.dispatchTouchEvent(ev)
+                    assignPointer(ev, ev.actionIndex)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!streamOwned) return super.dispatchTouchEvent(ev)
+                    // Snapshot: a forwarded MOVE can in principle switch
+                    // pages and mutate the map under us.
+                    for ((id, tile) in owners.entries.toList()) {
+                        val idx = ev.findPointerIndex(id)
+                        if (idx >= 0) {
+                            forward(tile, MotionEvent.ACTION_MOVE, ev.getX(idx), ev.getY(idx), ev)
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (!streamOwned) return super.dispatchTouchEvent(ev)
+                    val idx = ev.actionIndex
+                    val tile = owners.remove(ev.getPointerId(idx))
+                    if (tile != null) {
+                        forward(tile, MotionEvent.ACTION_UP, ev.getX(idx), ev.getY(idx), ev)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!streamOwned) return super.dispatchTouchEvent(ev)
+                    val snapshot = owners.entries.toList()
+                    owners.clear()
+                    streamOwned = false
+                    for ((id, tile) in snapshot) {
+                        val idx = ev.findPointerIndex(id)
+                        if (idx >= 0) {
+                            forward(tile, MotionEvent.ACTION_UP, ev.getX(idx), ev.getY(idx), ev)
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (!streamOwned) return super.dispatchTouchEvent(ev)
+                    val snapshot = owners.values.toList()
+                    owners.clear()
+                    streamOwned = false
+                    for (tile in snapshot) {
+                        forward(tile, MotionEvent.ACTION_CANCEL, 0f, 0f, ev)
+                    }
+                    return true
+                }
+                else -> return super.dispatchTouchEvent(ev)
+            }
         }
     }
 
@@ -983,8 +1220,11 @@ class LuxKeyboardService : InputMethodService() {
         val container = pageContainer ?: return
         container.removeAllViews()
         when (p) {
-            Page.LETTERS -> buildLettersPage(container)
-            Page.SYMBOLS -> buildSymbolsPage(container)
+            // Letters and symbols type through the gapless tiled
+            // container (v1.4); kaomoji and clipboard keep stock
+            // dispatch for their scroll-safe tap keys and click rows.
+            Page.LETTERS -> buildLettersPage(TiledKeyContainer(this).also { container.addView(it) })
+            Page.SYMBOLS -> buildSymbolsPage(TiledKeyContainer(this).also { container.addView(it) })
             Page.KAOMOJI -> buildKaomojiPage(container)
             Page.CLIPBOARD -> buildClipboardPage(container)
         }

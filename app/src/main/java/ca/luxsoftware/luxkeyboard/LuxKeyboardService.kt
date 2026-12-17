@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -13,23 +14,30 @@ import android.inputmethodservice.InputMethodService
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
+import android.util.Log
 import android.util.StateSet
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
+import kotlin.math.roundToInt
 
 /**
  * LuxKeyboard: big comfy keys, Mal's colours, and a dictionary that learns
@@ -48,6 +56,23 @@ import android.widget.TextView
  * undoes the character its first tap committed, and kaomoji faces insert
  * only on a clean tap (down + up, minimal travel) so scrolling the panel
  * never inserts anything.
+ *
+ * v1.3 feel pass (Mal: normal keys still felt delayed): the touch->commit
+ * path was re-traced end to end. Feedback (haptics/sound — both service
+ * IPC) no longer runs BEFORE the commit; the letter commits first, then
+ * the key-preview popup, then the buzz. Shift relabels reuse cached
+ * label objects instead of rebuilding 26 spanned labels per case flip.
+ * Learning reads the local mirror instead of an editor round-trip before
+ * every boundary key. Learned-word matching scans one first-letter
+ * bucket instead of the whole dictionary. And the missing piece of the
+ * feel itself: Gboard-style key-preview popups — the letter balloons
+ * above the key the instant it is touched.
+ *
+ * v1.3 also adds: an Undo key in the toolbar (restores the last deleted
+ * chunk; the delete buffer is memory-only, capped, cleared on every new
+ * input session, and never captures password fields) and a spacebar
+ * trackpad (hold the spacebar, slide to walk the cursor; the space the
+ * hold started with is taken back, and releasing ends the mode).
  */
 class LuxKeyboardService : InputMethodService() {
 
@@ -63,7 +88,17 @@ class LuxKeyboardService : InputMethodService() {
     private enum class Page { LETTERS, SYMBOLS, KAOMOJI, CLIPBOARD }
     private enum class Shift { OFF, ONE, LOCK }
 
-    private data class KeyTag(val main: Char, val hint: Char?)
+    /**
+     * Per-letter-key data. Both case labels are built ONCE (v1.3):
+     * refreshShiftLabels used to rebuild 26 spanned labels on every case
+     * flip — after the first letter of every sentence, among others.
+     */
+    private data class KeyTag(
+        val main: Char,
+        val hint: Char?,
+        val lowerLabel: CharSequence,
+        val upperLabel: CharSequence
+    )
 
     private lateinit var builtIn: BuiltInDictionary
     private lateinit var learned: LearnedWords
@@ -119,6 +154,41 @@ class LuxKeyboardService : InputMethodService() {
     private var deleteRepeater: Runnable? = null
     private var pendingSuggest: Runnable? = null
 
+    // Key-preview popup (v1.3): one shared popup, re-anchored per key.
+    // previewOwner is the key the popup currently belongs to, so a second
+    // finger's key can steal it and the first key's UP won't kill it.
+    private var previewPopup: PopupWindow? = null
+    private var previewTextView: TextView? = null
+    private var previewOwner: View? = null
+
+    // The case (upper/lower) last applied to the letter labels, so
+    // refreshShiftLabels can skip 26 setText calls when nothing flipped.
+    private var labelsUpperApplied: Boolean? = null
+
+    // Undo (v1.3): a memory-only stack of recently deleted chunks.
+    // A "run" is a burst of backspaces; the chunk is accumulated from a
+    // snapshot of the text before the cursor (one editor read per run,
+    // plus one per 64 chars on long holds) instead of a read per tap.
+    // Never written to disk, cleared on every new input session, and
+    // never captured in password/PIN fields (noLearn).
+    private val undoStack = ArrayDeque<String>()
+    private var delRunText = StringBuilder()
+    private var delRunSnapshot = ""
+    private var delRunActive = false
+    private var lastDeleteMs = 0L
+
+    // Spacebar trackpad (v1.3): hold the spacebar and slide to move the
+    // cursor. trackpadBaseCursor < 0 means extracted text was unavailable
+    // and cursor moves fall back to DPAD key events.
+    private var spaceButton: Button? = null
+    private var trackpadActive = false
+    private var trackpadBaseCursor = -1
+    private var trackpadTextLen = 0
+    private var trackpadApplied = 0
+    private var trackpadFrac = 0f
+    private var trackpadAnchorX = 0f
+    private var trackpadLastX = 0f
+
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         captureClip()
     }
@@ -134,6 +204,49 @@ class LuxKeyboardService : InputMethodService() {
         )
         // Symbols printed over the number row, 1..0 in order.
         private const val NUMBER_HINTS = "%\\|=[]<>{}"
+    }
+
+    /**
+     * Touch->commit timing instrumentation (v1.3). Ships OFF: with
+     * [ENABLED] false every hook is a single boolean check on the hot
+     * path. Flip it on in a debug build to log, per keystroke, the time
+     * from ACTION_DOWN receipt to commitText returning and to the next
+     * drawn frame, plus any feedback()/suggestion pass that takes 2 ms
+     * or more. (Timing is measured on-device — a keyboard's feel cannot
+     * be benchmarked from CI.)
+     */
+    private object Perf {
+        const val ENABLED = false
+        private var downAt = 0L
+
+        fun down() {
+            if (!ENABLED) return
+            downAt = SystemClock.uptimeMillis()
+        }
+
+        fun committed() {
+            if (!ENABLED) return
+            Log.d("LuxKB-Perf", "down->commit ${SystemClock.uptimeMillis() - downAt} ms")
+        }
+
+        fun frame() {
+            if (!ENABLED) return
+            val t = downAt
+            Choreographer.getInstance().postFrameCallback {
+                Log.d("LuxKB-Perf", "down->frame ${SystemClock.uptimeMillis() - t} ms")
+            }
+        }
+
+        fun timed(tag: String, block: () -> Unit) {
+            if (!ENABLED) {
+                block()
+                return
+            }
+            val t = SystemClock.uptimeMillis()
+            block()
+            val d = SystemClock.uptimeMillis() - t
+            if (d >= 2) Log.d("LuxKB-Perf", "$tag took $d ms")
+        }
     }
 
     // ---------- lifecycle ----------
@@ -214,7 +327,10 @@ class LuxKeyboardService : InputMethodService() {
     override fun onFinishInput() {
         super.onFinishInput()
         learnCurrentWord()
+        endDeleteRun()
         stopDeleteRepeat()
+        dismissKeyPreview()
+        exitTrackpad()
         pendingSuggest?.let { uiHandler.removeCallbacks(it) }
         pendingSuggest = null
     }
@@ -228,6 +344,11 @@ class LuxKeyboardService : InputMethodService() {
         tailKnown = true
         pendingLearnWord = null
         pendingBackspaces = 0
+        // The undo buffer never outlives its input session.
+        undoStack.clear()
+        delRunText = StringBuilder()
+        delRunSnapshot = ""
+        delRunActive = false
     }
 
     private fun mirrorAppend(c: Char) {
@@ -345,9 +466,14 @@ class LuxKeyboardService : InputMethodService() {
     }
 
     /**
-     * A typing key: commits on finger-DOWN (not up), feedback instantly, and
-     * an optional long-press action that fires while the finger is still
-     * down (used for the printed hint symbols).
+     * A typing key: commits on finger-DOWN (not up), and an optional
+     * long-press action that fires while the finger is still down (used
+     * for the printed hint symbols).
+     *
+     * v1.3 ordering inside ACTION_DOWN is deliberate: pressed state, then
+     * the COMMIT, then the preview popup, then feedback. v1.0–v1.2 ran
+     * feedback() first, so every letter waited behind the vibrator/audio
+     * service calls before its commitText even started.
      *
      * v1.2 stroke tracking: the listener follows the stroke. If it turns
      * into an upward swipe (travel past the threshold, or a fast upward
@@ -358,10 +484,14 @@ class LuxKeyboardService : InputMethodService() {
      * screen bottom) never commits at all, unless [guardStrip] is off
      * (the space strip under the board opts out: it IS the spacebar's
      * downward hit extension, and its own swipe tracking undoes strays).
+     * The preview popup follows the same stroke lifecycle: a cancelled
+     * stroke takes its popup with it.
      *
      * [onDownAt], when given, replaces [onDown] and receives the touch
      * position inside the key (used by , and . so their inner edge can act
-     * as extra spacebar).
+     * as extra spacebar). [preview], when given, is the text ballooned
+     * above the key while it is touched; [previewAlt] replaces it when
+     * the long-press fires (the hint symbol the letter is becoming).
      */
     private fun makeKey(
         label: CharSequence,
@@ -373,7 +503,9 @@ class LuxKeyboardService : InputMethodService() {
         onDownAt: ((x: Float, width: Float) -> Unit)? = null,
         onLongPress: (() -> Unit)? = null,
         onCancel: (() -> Unit)? = null,
-        guardStrip: Boolean = true
+        guardStrip: Boolean = true,
+        preview: (() -> String)? = null,
+        previewAlt: (() -> String)? = null
     ): Button {
         val b = baseButton(label, weight, special, textSizeSp, heightDp)
         val swipeUpPx = dp(26).toFloat()
@@ -407,21 +539,28 @@ class LuxKeyboardService : InputMethodService() {
                     swipeCancelled = false
                     v.isPressed = true
                     longFired = false
-                    feedback(v)
+                    Perf.down()
                     if (onLongPress != null) {
                         val r = Runnable {
                             longFired = true
                             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                             onLongPress()
+                            if (previewAlt != null) updateKeyPreview(v, previewAlt())
                         }
                         pendingLong = r
                         uiHandler.postDelayed(r, 320)
                     }
+                    // Commit FIRST (v1.3): the letter must not queue
+                    // behind the popup window or the vibrator service.
                     if (onDownAt != null) {
                         onDownAt(ev.x, v.width.toFloat())
                     } else {
                         onDown?.invoke()
                     }
+                    Perf.committed()
+                    Perf.frame()
+                    if (preview != null) showKeyPreview(v, preview())
+                    Perf.timed("feedback") { feedback(v) }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -440,6 +579,7 @@ class LuxKeyboardService : InputMethodService() {
                         swipeCancelled = true
                         cancelLong()
                         v.isPressed = false
+                        dismissKeyPreview(v)
                         // Undo the first tap's commit — unless the
                         // long-press already replaced it deliberately.
                         if (!longFired) onCancel?.invoke()
@@ -450,12 +590,91 @@ class LuxKeyboardService : InputMethodService() {
                     cancelLong()
                     pointerId = -1
                     v.isPressed = false
+                    dismissKeyPreview(v)
                     true
                 }
                 else -> false
             }
         }
         return b
+    }
+
+    // ---------- key preview popups (v1.3) ----------
+
+    /**
+     * Balloon [text] above [anchor], Gboard-style: the instant visual
+     * answer that makes a keyboard feel snappy. One shared popup, moved
+     * and re-labelled per key; a separate window, so it can rise above
+     * the top row without being clipped by the board. Never shown for
+     * password/PIN fields (noLearn), never touchable, and wrapped so a
+     * dying window can never take typing down with it.
+     */
+    private fun showKeyPreview(anchor: View, text: String) {
+        if (noLearn) return
+        try {
+            var popup = previewPopup
+            if (popup == null) {
+                val tv = TextView(this)
+                tv.setTextColor(colText)
+                tv.textSize = 28f
+                tv.typeface = Typeface.DEFAULT_BOLD
+                tv.gravity = Gravity.CENTER
+                tv.background = GradientDrawable().apply {
+                    setColor(Color.rgb(74, 36, 128))
+                    setStroke(dp(1), colAccent)
+                    cornerRadius = dp(10).toFloat()
+                }
+                tv.setPadding(dp(6), 0, dp(6), dp(2))
+                popup = PopupWindow(tv)
+                popup.isTouchable = false
+                popup.isFocusable = false
+                popup.isOutsideTouchable = false
+                popup.isClippingEnabled = false
+                popup.elevation = dp(6).toFloat()
+                previewPopup = popup
+                previewTextView = tv
+            }
+            previewTextView?.text = text
+            val w = maxOf(anchor.width + dp(10), dp(48))
+            val h = dp(58)
+            val loc = IntArray(2)
+            anchor.getLocationInWindow(loc)
+            val x = loc[0] + anchor.width / 2 - w / 2
+            val y = loc[1] - h - dp(6)
+            previewOwner = anchor
+            if (popup.isShowing) {
+                popup.update(x, y, w, h)
+            } else {
+                popup.width = w
+                popup.height = h
+                popup.showAtLocation(anchor, Gravity.NO_GRAVITY, x, y)
+            }
+        } catch (e: Exception) {
+            // A preview is decoration; typing never depends on it.
+        }
+    }
+
+    /** Re-label the showing popup (long-press turned the letter into its hint symbol). */
+    private fun updateKeyPreview(anchor: View, text: String) {
+        if (previewOwner !== anchor) return
+        try {
+            if (previewPopup?.isShowing == true) previewTextView?.text = text
+        } catch (e: Exception) {
+        }
+    }
+
+    /**
+     * Dismiss the popup. With [owner] given, only dismisses if the popup
+     * currently belongs to that key (a faster second finger may have
+     * stolen it); with null, dismisses unconditionally.
+     */
+    private fun dismissKeyPreview(owner: View? = null) {
+        if (owner != null && previewOwner !== owner) return
+        previewOwner = null
+        try {
+            previewPopup?.dismiss()
+        } catch (e: Exception) {
+        }
     }
 
     /**
@@ -535,8 +754,8 @@ class LuxKeyboardService : InputMethodService() {
                     pointerId = ev.getPointerId(0)
                     downY = ev.y
                     v.isPressed = true
-                    feedback(v)
                     doBackspace()
+                    feedback(v)
                     val r = object : Runnable {
                         override fun run() {
                             doBackspace()
@@ -620,14 +839,15 @@ class LuxKeyboardService : InputMethodService() {
         }
         board.setPadding(dp(4), dp(6), dp(4), dp(4))
 
-        // Toolbar row (Gboard-style, working functions only): clipboard,
-        // kaomoji, voice input, hide keyboard, settings.
+        // Toolbar row (Gboard-style, working functions only): undo,
+        // clipboard, kaomoji, voice input, hide keyboard, settings.
         val toolbar = LinearLayout(this)
         toolbar.orientation = LinearLayout.HORIZONTAL
         toolbar.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
         )
         if (bgActive) toolbar.setBackgroundColor(Color.argb(130, 13, 5, 24))
+        toolbar.addView(makeKey("↩", 1f, special = true, textSizeSp = 17f, heightDp = 36, onDown = { tapUndo() }))
         toolbar.addView(makeKey("📋", 1f, special = true, textSizeSp = 17f, heightDp = 36, onDown = { showPage(Page.CLIPBOARD) }))
         toolbar.addView(makeKey("(ᵔᴥᵔ)", 1f, special = true, textSizeSp = 14f, heightDp = 36, onDown = { showPage(Page.KAOMOJI) }))
         toolbar.addView(makeKey("🎤", 1f, special = true, textSizeSp = 17f, heightDp = 36, onDown = { tapVoice() }))
@@ -758,6 +978,8 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun showPage(p: Page) {
         page = p
+        dismissKeyPreview()
+        exitTrackpad()
         val container = pageContainer ?: return
         container.removeAllViews()
         when (p) {
@@ -767,21 +989,29 @@ class LuxKeyboardService : InputMethodService() {
             Page.CLIPBOARD -> buildClipboardPage(container)
         }
         updateStripWeights()
+        // Fresh buttons are built with lowercase labels; force the next
+        // refreshShiftLabels to re-apply the current case.
+        labelsUpperApplied = null
         refreshShiftLabels()
         applySuggestions()
     }
 
     private fun letterKey(ch: Char): Button {
         val hint = LETTER_HINTS[ch]
+        val hintStr = hint?.toString()
+        val lower = hintLabel(ch.toString(), hint)
+        val upper = hintLabel(ch.uppercaseChar().toString(), hint)
         val b = makeKey(
-            hintLabel(ch.toString(), hint), 1f,
+            lower, 1f,
             onDown = { commitLetter(ch) },
-            onLongPress = if (hint != null) {
-                { replaceLastWith(hint.toString()) }
+            onLongPress = if (hintStr != null) {
+                { replaceLastWith(hintStr) }
             } else null,
-            onCancel = { undoOneChar() }
+            onCancel = { undoOneChar() },
+            preview = { if (shift != Shift.OFF) ch.uppercaseChar().toString() else ch.toString() },
+            previewAlt = hintStr?.let { s -> { s } }
         )
-        b.tag = KeyTag(ch, hint)
+        b.tag = KeyTag(ch, hint, lower, upper)
         letterButtons.add(b)
         return b
     }
@@ -798,7 +1028,9 @@ class LuxKeyboardService : InputMethodService() {
                     textSizeSp = 17f, heightDp = 48,
                     onDown = { commitRaw(d.toString()) },
                     onLongPress = { replaceLastWith(hint.toString()) },
-                    onCancel = { undoOneChar() }
+                    onCancel = { undoOneChar() },
+                    preview = { d.toString() },
+                    previewAlt = { hint.toString() }
                 )
             )
         }
@@ -839,7 +1071,7 @@ class LuxKeyboardService : InputMethodService() {
                 makeKey("?123", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.SYMBOLS) }),
                 makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f, onDown = { showPage(Page.KAOMOJI) }),
                 separatorKey(",", leftNeighbor = true) { commitSeparator(it) },
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
+                makeSpaceKey(3.6f),
                 separatorKey(".", leftNeighbor = false) { commitSeparator(it) },
                 makeKey("⏎", 1.4f, special = true, onDown = { tapEnter() })
             )
@@ -871,18 +1103,18 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun buildSymbolsPage(container: LinearLayout) {
         val digits = "1234567890".map { ch ->
-            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() })
+            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() }, preview = { ch.toString() })
         }.toTypedArray()
         container.addView(rowOf(*digits))
 
         val symRow2 = "@#\$%&*+-()".map { ch ->
-            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() })
+            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() }, preview = { ch.toString() })
         }.toTypedArray()
         container.addView(rowOf(*symRow2))
 
         val row3 = ArrayList<View>()
         for (ch in listOf('!', '"', '\'', ':', ';', '/', '?')) {
-            row3.add(makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() }))
+            row3.add(makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() }, preview = { ch.toString() }))
         }
         row3.add(makeDeleteKey(1.5f))
         container.addView(rowOf(*row3.toTypedArray()))
@@ -892,7 +1124,7 @@ class LuxKeyboardService : InputMethodService() {
                 makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
                 makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f, onDown = { showPage(Page.KAOMOJI) }),
                 separatorKey(",", leftNeighbor = true) { commitRaw(it) },
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
+                makeSpaceKey(3.6f),
                 separatorKey(".", leftNeighbor = false) { commitRaw(it) },
                 makeKey("⏎", 1.4f, special = true, onDown = { tapEnter() })
             )
@@ -946,7 +1178,7 @@ class LuxKeyboardService : InputMethodService() {
         container.addView(
             rowOf(
                 makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
+                makeSpaceKey(3.6f),
                 makeDeleteKey(1.5f)
             )
         )
@@ -1032,13 +1264,14 @@ class LuxKeyboardService : InputMethodService() {
         container.addView(
             rowOf(
                 makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
+                makeSpaceKey(3.6f),
                 makeDeleteKey(1.5f)
             )
         )
     }
 
     private fun insertClip(text: String) {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         pendingLearnWord = null
         ic.commitText(text, 1)
@@ -1089,6 +1322,7 @@ class LuxKeyboardService : InputMethodService() {
     }
 
     private fun commitRaw(s: String) {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         pendingLearnWord = null
         ic.commitText(s, 1)
@@ -1102,6 +1336,7 @@ class LuxKeyboardService : InputMethodService() {
     }
 
     private fun commitLetter(ch: Char) {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         pendingLearnWord = null
         val out = if (shift != Shift.OFF) ch.uppercaseChar() else ch
@@ -1121,6 +1356,7 @@ class LuxKeyboardService : InputMethodService() {
      * as a tap turns into an upward swipe — the tap never really happened.
      */
     private fun undoOneChar() {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         ic.deleteSurroundingText(1, 0)
         mirrorDropLast()
@@ -1130,6 +1366,7 @@ class LuxKeyboardService : InputMethodService() {
 
     /** Undo a space tap, including the double-space ". " conversion. */
     private fun undoSpace() {
+        endDeleteRun()
         if (!spaceTapConverted) {
             undoOneChar()
             return
@@ -1147,6 +1384,7 @@ class LuxKeyboardService : InputMethodService() {
 
     /** Long-press on a hinted key: swap the just-typed character for the hint symbol. */
     private fun replaceLastWith(s: String) {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         pendingLearnWord = null
         ic.deleteSurroundingText(1, 0)
@@ -1164,6 +1402,7 @@ class LuxKeyboardService : InputMethodService() {
 
     /** Space and sentence punctuation: the moment a finished word gets learned. */
     private fun commitSeparator(sep: String) {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         learnCurrentWord()
         ic.commitText(sep, 1)
@@ -1173,7 +1412,183 @@ class LuxKeyboardService : InputMethodService() {
         scheduleSuggestions()
     }
 
+    // ---------- spacebar trackpad (v1.3) ----------
+
+    /**
+     * The spacebar, with its own touch handling (it can't use makeKey:
+     * it has a third mode). A tap is a space, committed on DOWN exactly
+     * like v1.1/v1.2 — including the upward-swipe cancel that takes the
+     * space back. But HOLD it (~300 ms, finger near-still) and it turns
+     * into a trackpad: the space the tap committed is taken back, and
+     * sliding the finger walks the text cursor a character at a time
+     * until the finger lifts. While the trackpad is live the stroke
+     * tracking below deliberately does NOT swipe-cancel — a held, slow
+     * slide is not a fast upward swipe, and the two never fight.
+     */
+    private fun makeSpaceKey(weight: Float): Button {
+        val b = baseButton("L U X", weight, special = true, textSizeSp = 14f)
+        spaceButton = b
+        val swipeUpPx = dp(26).toFloat()
+        val flickUpPx = dp(12).toFloat()
+        val slopPx = dp(10).toFloat()
+        var pointerId = -1
+        var downX = 0f
+        var downY = 0f
+        var lastX = 0f
+        var downAtMs = 0L
+        var swipeCancelled = false
+        var downCommitted = false
+        var pendingHold: Runnable? = null
+        fun cancelHold() {
+            pendingHold?.let { uiHandler.removeCallbacks(it) }
+            pendingHold = null
+        }
+        b.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // Same gesture-strip guard as every other key.
+                    if (navInsetPx > 0 &&
+                        ev.rawY >= resources.displayMetrics.heightPixels - navInsetPx
+                    ) {
+                        return@setOnTouchListener true
+                    }
+                    pointerId = ev.getPointerId(0)
+                    downX = ev.x
+                    downY = ev.y
+                    lastX = ev.x
+                    downAtMs = System.currentTimeMillis()
+                    swipeCancelled = false
+                    v.isPressed = true
+                    // Only undo later (trackpad entry / swipe cancel) if
+                    // this DOWN really committed a space.
+                    downCommitted = currentInputConnection != null
+                    if (downCommitted) tapSpace()
+                    feedback(v)
+                    val r = Runnable { if (!swipeCancelled && downCommitted) enterTrackpad(lastX) }
+                    pendingHold = r
+                    uiHandler.postDelayed(r, 300)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (pointerId < 0) return@setOnTouchListener true
+                    val idx = ev.findPointerIndex(pointerId)
+                    if (idx < 0) return@setOnTouchListener true
+                    val x = ev.getX(idx)
+                    val y = ev.getY(idx)
+                    lastX = x
+                    if (trackpadActive) {
+                        trackpadMove(x)
+                        return@setOnTouchListener true
+                    }
+                    if (swipeCancelled) return@setOnTouchListener true
+                    val dx = x - downX
+                    val dy = y - downY
+                    if (kotlin.math.hypot(dx, dy) > slopPx) cancelHold()
+                    val upTravel = -dy
+                    val elapsed = System.currentTimeMillis() - downAtMs
+                    val flick = upTravel > flickUpPx && elapsed in 1L..100L &&
+                        upTravel / elapsed > 0.30f
+                    if (upTravel > swipeUpPx || flick) {
+                        swipeCancelled = true
+                        cancelHold()
+                        v.isPressed = false
+                        if (downCommitted) undoSpace()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    cancelHold()
+                    exitTrackpad()
+                    pointerId = -1
+                    v.isPressed = false
+                    true
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> true
+                else -> false
+            }
+        }
+        return b
+    }
+
+    /**
+     * Enter trackpad mode: take back the space the initial tap committed,
+     * snapshot the cursor position from the extracted text (one read per
+     * activation), and show the mode on the spacebar itself.
+     */
+    private fun enterTrackpad(anchorX: Float) {
+        if (trackpadActive) return
+        undoSpace()
+        trackpadActive = true
+        trackpadAnchorX = anchorX
+        val et = try {
+            currentInputConnection?.getExtractedText(ExtractedTextRequest(), 0)
+        } catch (e: Exception) {
+            null
+        }
+        if (et?.text != null) {
+            trackpadBaseCursor = et.selectionEnd
+            trackpadTextLen = et.text.length
+            trackpadApplied = et.selectionEnd
+        } else {
+            // No extracted text (some editors refuse): DPAD fallback.
+            trackpadBaseCursor = -1
+            trackpadApplied = 0
+            trackpadFrac = 0f
+            trackpadLastX = anchorX
+        }
+        spaceButton?.text = "◂ ▸"
+        spaceButton?.setTextColor(colAccent)
+        spaceButton?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    /** Slide -> cursor. Horizontal only: about one character per 14 dp. */
+    private fun trackpadMove(x: Float) {
+        val ic = currentInputConnection ?: return
+        val pxPerChar = dp(14).toFloat()
+        if (trackpadBaseCursor >= 0) {
+            val want = (trackpadBaseCursor +
+                ((x - trackpadAnchorX) / pxPerChar).roundToInt())
+                .coerceIn(0, trackpadTextLen)
+            if (want != trackpadApplied) {
+                try {
+                    ic.setSelection(want, want)
+                } catch (e: Exception) {
+                }
+                trackpadApplied = want
+            }
+        } else {
+            trackpadFrac += (x - trackpadLastX) / pxPerChar
+            trackpadLastX = x
+            var whole = trackpadFrac.toInt()
+            if (whole != 0) {
+                trackpadFrac -= whole
+                val code = if (whole > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                if (whole < 0) whole = -whole
+                try {
+                    repeat(whole) {
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+                    }
+                } catch (e: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun exitTrackpad() {
+        if (!trackpadActive) return
+        trackpadActive = false
+        spaceButton?.text = "L U X"
+        spaceButton?.setTextColor(colText)
+        // The cursor may now sit mid-text, where the mirror no longer
+        // describes it. Mark both trackers unknown: suggestions and
+        // learning fall back to editor reads until the next boundary.
+        mirrorKnown = false
+        tailKnown = false
+    }
+
     private fun tapSpace() {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         val now = System.currentTimeMillis()
         val tailStr = if (tailKnown) tail.toString() else ""
@@ -1201,6 +1616,7 @@ class LuxKeyboardService : InputMethodService() {
     }
 
     private fun tapEnter() {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         learnCurrentWord()
         pendingLearnWord = null
@@ -1221,8 +1637,72 @@ class LuxKeyboardService : InputMethodService() {
         scheduleSuggestions()
     }
 
+    // ---------- undo (v1.3) ----------
+
+    /**
+     * Record the character a backspace is about to delete. Runs BEFORE
+     * the delete. The first backspace of a run snapshots the 64 chars
+     * before the cursor (one editor read); the run then consumes that
+     * snapshot locally — including hold-delete repeats — re-reading only
+     * when the snapshot runs dry. A pause over ~1.5 s ends the run, so
+     * undo restores in natural chunks. Never captures in password/PIN
+     * fields (noLearn), and the buffer is memory-only.
+     */
+    private fun captureDeleteChar() {
+        if (noLearn) return
+        val now = System.currentTimeMillis()
+        if (!delRunActive || now - lastDeleteMs > 1500) {
+            endDeleteRun()
+            delRunActive = true
+            delRunSnapshot = readBeforeCursor(64)
+        } else if (delRunSnapshot.isEmpty()) {
+            delRunSnapshot = readBeforeCursor(64)
+        }
+        if (delRunSnapshot.isNotEmpty()) {
+            val ch = delRunSnapshot[delRunSnapshot.length - 1]
+            delRunSnapshot = delRunSnapshot.substring(0, delRunSnapshot.length - 1)
+            if (delRunText.length < 1000) delRunText.insert(0, ch)
+        }
+        lastDeleteMs = now
+    }
+
+    private fun readBeforeCursor(n: Int): String {
+        return try {
+            currentInputConnection?.getTextBeforeCursor(n, 0)?.toString() ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    /** Close the current delete run and push its chunk onto the undo stack. */
+    private fun endDeleteRun() {
+        if (delRunText.isNotEmpty()) {
+            undoStack.addLast(delRunText.toString())
+            while (undoStack.size > 20) undoStack.removeFirst()
+        }
+        delRunText = StringBuilder()
+        delRunSnapshot = ""
+        delRunActive = false
+    }
+
+    /** Undo key: bring back the most recently deleted chunk at the cursor. */
+    private fun tapUndo() {
+        endDeleteRun()
+        if (undoStack.isEmpty()) return
+        val chunk = undoStack.removeLast()
+        val ic = currentInputConnection ?: run {
+            undoStack.addLast(chunk)
+            return
+        }
+        ic.commitText(chunk, 1)
+        tailAppend(chunk)
+        mirrorClear()
+        scheduleSuggestions()
+    }
+
     private fun doBackspace() {
         val ic = currentInputConnection ?: return
+        captureDeleteChar()
         ic.deleteSurroundingText(1, 0)
         mirrorDropLast()
         tailDropLast()
@@ -1254,10 +1734,15 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun refreshShiftLabels() {
         val upper = shift != Shift.OFF
-        for (b in letterButtons) {
-            val tag = b.tag as? KeyTag ?: continue
-            val shown = if (upper) tag.main.uppercaseChar() else tag.main
-            b.text = hintLabel(shown.toString(), tag.hint)
+        // v1.3: only touch the 26 letter buttons when the case actually
+        // flipped, and hand them the cached label objects — no spanned
+        // label rebuilds on the typing path.
+        if (labelsUpperApplied != upper) {
+            labelsUpperApplied = upper
+            for (b in letterButtons) {
+                val tag = b.tag as? KeyTag ?: continue
+                b.text = if (upper) tag.upperLabel else tag.lowerLabel
+            }
         }
         shiftButton?.text = if (shift == Shift.LOCK) "⇪" else "⇧"
         shiftButton?.setTextColor(if (shift == Shift.OFF) colText else colAccent)
@@ -1274,6 +1759,7 @@ class LuxKeyboardService : InputMethodService() {
     }
 
     private fun insertKaomoji(face: String) {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         pendingLearnWord = null
         ic.commitText(face, 1)
@@ -1297,7 +1783,14 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun learnCurrentWord() {
         if (noLearn) return
-        val w = currentWordFromEditor()
+        // v1.3: the mirror already holds the current word letter-for-
+        // letter (it is what suggestions read), so learning no longer
+        // pays an editor round-trip on every boundary key — the space or
+        // punctuation that finishes a word used to wait behind a
+        // getTextBeforeCursor IPC for this. Only when the mirror has
+        // lost track (cursor moved by hand, text edited elsewhere) do
+        // we fall back to the once-per-word editor read.
+        val w = if (mirrorKnown) mirror.toString() else currentWordFromEditor()
         if (w.length >= 2 && w.any { it.isLetter() }) {
             val key = w.lowercase()
             learned.learn(key)
@@ -1307,6 +1800,7 @@ class LuxKeyboardService : InputMethodService() {
     }
 
     private fun tapSuggestion(word: String) {
+        endDeleteRun()
         val ic = currentInputConnection ?: return
         val w = if (mirrorKnown) mirror.toString() else currentWordFromEditor()
         if (w.isNotEmpty()) {
@@ -1325,7 +1819,7 @@ class LuxKeyboardService : InputMethodService() {
     /** Debounced: a burst of fast typing coalesces into one strip update. */
     private fun scheduleSuggestions() {
         pendingSuggest?.let { uiHandler.removeCallbacks(it) }
-        val r = Runnable { applySuggestions() }
+        val r = Runnable { Perf.timed("suggestions") { applySuggestions() } }
         pendingSuggest = r
         uiHandler.postDelayed(r, 30)
     }

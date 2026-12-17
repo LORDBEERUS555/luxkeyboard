@@ -11,6 +11,18 @@ suggestions are offers, not corrections.
 **100% offline.** No internet permission, no accounts, no network, ever.
 Learning happens on the phone only. Password boxes are never learned from.
 
+## What's new in v1.3
+
+The delay hunt: letters now commit before the buzz fires (the vibrator no
+longer sits in front of every keystroke), shift labels are cached instead
+of rebuilt, learning reads the keyboard's own word tracking instead of an
+app round-trip, and learned-word matching is bucketed by first letter.
+Plus the feel itself — Gboard-style key-preview popups that balloon the
+letter above your finger. New tricks: a toolbar **Undo** key (↩) that
+restores the last deleted chunk (memory only, wiped per session, never in
+password boxes), and a **spacebar trackpad** — hold the spacebar and slide
+to walk the text cursor. Full plain-words list: `release-notes-v1.3.md`.
+
 ## What's new in v1.1
 
 Faster keys (letters land on finger-down, suggestions no longer wait on the

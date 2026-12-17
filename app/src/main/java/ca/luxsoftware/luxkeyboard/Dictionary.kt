@@ -141,6 +141,11 @@ class LearnedWords(context: Context) {
     @Volatile
     private var sortedCache: List<String>? = null
 
+    // First-letter buckets over the sorted list (v1.3): matches() scans
+    // one bucket instead of walking the whole dictionary per refresh.
+    @Volatile
+    private var byFirstCache: Map<Char, List<String>>? = null
+
     init {
         load()
     }
@@ -197,6 +202,8 @@ class LearnedWords(context: Context) {
             counts.entries.sortedByDescending { it.value }.map { it.key }
         }
         sortedCache = sorted
+        // groupBy preserves the frequency order inside each bucket.
+        byFirstCache = sorted.groupBy { it[0] }
         return sorted
     }
 
@@ -205,6 +212,7 @@ class LearnedWords(context: Context) {
             counts[word] = (counts[word] ?: 0) + 1
         }
         sortedCache = null
+        byFirstCache = null
         save()
     }
 
@@ -214,13 +222,16 @@ class LearnedWords(context: Context) {
             if (c <= 0) counts.remove(word) else counts[word] = c
         }
         sortedCache = null
+        byFirstCache = null
         save()
     }
 
     fun matches(prefix: String, limit: Int): List<String> {
-        if (limit <= 0) return emptyList()
+        if (limit <= 0 || prefix.isEmpty()) return emptyList()
+        val all = sortedWords()
+        val bucket = byFirstCache?.get(prefix[0]) ?: all
         val out = ArrayList<String>(limit)
-        for (w in sortedWords()) {
+        for (w in bucket) {
             if (w.length > prefix.length && w.startsWith(prefix)) {
                 out.add(w)
                 if (out.size >= limit) break
@@ -238,6 +249,7 @@ class LearnedWords(context: Context) {
     fun clear() {
         synchronized(counts) { counts.clear() }
         sortedCache = null
+        byFirstCache = null
         save()
     }
 }

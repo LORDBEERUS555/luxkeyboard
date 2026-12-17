@@ -39,6 +39,15 @@ import android.widget.TextView
  * click listeners), suggestions read a local mirror of the current word
  * instead of an IPC round-trip per keystroke, suggestion refreshes are
  * debounced, and prefs are cached instead of re-read per tap.
+ *
+ * v1.2 reachability pass: the board now pads itself by the navigation-bar
+ * inset and grows a "space strip" under the bottom row, so the spacebar
+ * sits fully above the system gesture strip with an extended hit area
+ * (down into the strip, sideways into the inner edges of , and .). Touch
+ * handling tracks each stroke: a stroke that turns into an upward swipe
+ * undoes the character its first tap committed, and kaomoji faces insert
+ * only on a clean tap (down + up, minimal travel) so scrolling the panel
+ * never inserts anything.
  */
 class LuxKeyboardService : InputMethodService() {
 
@@ -83,7 +92,17 @@ class LuxKeyboardService : InputMethodService() {
     private var bgBitmap: Bitmap? = null
     private var builtBgMtime = Long.MIN_VALUE
 
+    // Navigation-bar inset (px), learned from the window insets the system
+    // dispatches to the board. Zero until the first dispatch — and zero is
+    // also correct when the IME window already sits above the nav bar.
+    // The bottom "space strip" row lives in the inset zone under the keys.
+    private var navInsetPx = 0
+    private var stripRow: LinearLayout? = null
+    private var stripLeft: View? = null
+    private var stripRight: View? = null
+
     private var lastSpaceMs = 0L
+    private var spaceTapConverted = false
     private var lastShiftTapMs = 0L
     private var pendingLearnWord: String? = null
     private var pendingBackspaces = 0
@@ -158,6 +177,9 @@ class LuxKeyboardService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         refreshPrefs()
+        // Re-ask for the window insets so the nav-bar padding tracks the
+        // current nav setup (gesture vs 3-button can change while we live).
+        root?.requestApplyInsets()
         // Rebuild if the key-size setting or the background photo changed
         // while we were away.
         val bgMtime = KeyboardBg.file(this).let { if (it.exists()) it.lastModified() else Long.MIN_VALUE }
@@ -326,6 +348,20 @@ class LuxKeyboardService : InputMethodService() {
      * A typing key: commits on finger-DOWN (not up), feedback instantly, and
      * an optional long-press action that fires while the finger is still
      * down (used for the printed hint symbols).
+     *
+     * v1.2 stroke tracking: the listener follows the stroke. If it turns
+     * into an upward swipe (travel past the threshold, or a fast upward
+     * flick), the commit from the initial tap is undone via [onCancel] and
+     * nothing further is committed for that stroke — a home-gesture swipe
+     * or a thumb flick no longer "clicks for him". A touch that begins
+     * inside the system gesture strip (rawY within the nav inset of the
+     * screen bottom) never commits at all, unless [guardStrip] is off
+     * (the space strip under the board opts out: it IS the spacebar's
+     * downward hit extension, and its own swipe tracking undoes strays).
+     *
+     * [onDownAt], when given, replaces [onDown] and receives the touch
+     * position inside the key (used by , and . so their inner edge can act
+     * as extra spacebar).
      */
     private fun makeKey(
         label: CharSequence,
@@ -333,15 +369,42 @@ class LuxKeyboardService : InputMethodService() {
         special: Boolean = false,
         textSizeSp: Float = 20f,
         heightDp: Int = keyHeightDp(),
-        onDown: () -> Unit,
-        onLongPress: (() -> Unit)? = null
+        onDown: (() -> Unit)? = null,
+        onDownAt: ((x: Float, width: Float) -> Unit)? = null,
+        onLongPress: (() -> Unit)? = null,
+        onCancel: (() -> Unit)? = null,
+        guardStrip: Boolean = true
     ): Button {
         val b = baseButton(label, weight, special, textSizeSp, heightDp)
+        val swipeUpPx = dp(26).toFloat()
+        val flickUpPx = dp(12).toFloat()
+        val slopPx = dp(10).toFloat()
         var longFired = false
         var pendingLong: Runnable? = null
+        var pointerId = -1
+        var downX = 0f
+        var downY = 0f
+        var downAtMs = 0L
+        var swipeCancelled = false
+        fun cancelLong() {
+            pendingLong?.let { uiHandler.removeCallbacks(it) }
+            pendingLong = null
+        }
         b.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // A touch born in the system gesture strip belongs to
+                    // the system (home/back gestures), not to a key.
+                    if (guardStrip && navInsetPx > 0 &&
+                        ev.rawY >= resources.displayMetrics.heightPixels - navInsetPx
+                    ) {
+                        return@setOnTouchListener true
+                    }
+                    pointerId = ev.getPointerId(0)
+                    downX = ev.x
+                    downY = ev.y
+                    downAtMs = System.currentTimeMillis()
+                    swipeCancelled = false
                     v.isPressed = true
                     longFired = false
                     feedback(v)
@@ -354,13 +417,105 @@ class LuxKeyboardService : InputMethodService() {
                         pendingLong = r
                         uiHandler.postDelayed(r, 320)
                     }
-                    onDown()
+                    if (onDownAt != null) {
+                        onDownAt(ev.x, v.width.toFloat())
+                    } else {
+                        onDown?.invoke()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (pointerId < 0 || swipeCancelled) return@setOnTouchListener true
+                    val idx = ev.findPointerIndex(pointerId)
+                    if (idx < 0) return@setOnTouchListener true
+                    val dx = ev.getX(idx) - downX
+                    val dy = ev.getY(idx) - downY
+                    val travel = kotlin.math.hypot(dx, dy)
+                    if (travel > slopPx) cancelLong()
+                    val upTravel = -dy
+                    val elapsed = System.currentTimeMillis() - downAtMs
+                    val flick = upTravel > flickUpPx && elapsed in 1L..100L &&
+                        upTravel / elapsed > 0.30f
+                    if (upTravel > swipeUpPx || flick) {
+                        swipeCancelled = true
+                        cancelLong()
+                        v.isPressed = false
+                        // Undo the first tap's commit — unless the
+                        // long-press already replaced it deliberately.
+                        if (!longFired) onCancel?.invoke()
+                    }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    pendingLong?.let { uiHandler.removeCallbacks(it) }
-                    pendingLong = null
+                    cancelLong()
+                    pointerId = -1
                     v.isPressed = false
+                    true
+                }
+                else -> false
+            }
+        }
+        return b
+    }
+
+    /**
+     * A tap-only key for scrollable panels (kaomoji): the action fires on
+     * finger-UP, and only if the stroke stayed a clean tap — travel under
+     * the slop the whole way. A stroke that travels is a scroll, never a
+     * choice, so scrolling the panel can't insert the face it started on
+     * or crossed. (The panel's ScrollView also intercepts travelling
+     * strokes and cancels us; the slop check covers strokes the scroller
+     * doesn't take, e.g. at the panel's edge.)
+     */
+    private fun makeTapKey(
+        label: CharSequence,
+        weight: Float,
+        special: Boolean = false,
+        textSizeSp: Float = 20f,
+        heightDp: Int = keyHeightDp(),
+        onTap: () -> Unit
+    ): Button {
+        val b = baseButton(label, weight, special, textSizeSp, heightDp)
+        val slopPx = dp(14).toFloat()
+        var pointerId = -1
+        var downX = 0f
+        var downY = 0f
+        var travelled = false
+        b.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pointerId = ev.getPointerId(0)
+                    downX = ev.x
+                    downY = ev.y
+                    travelled = false
+                    v.isPressed = true
+                    feedback(v)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (pointerId >= 0 && !travelled) {
+                        val idx = ev.findPointerIndex(pointerId)
+                        if (idx >= 0) {
+                            val dx = ev.getX(idx) - downX
+                            val dy = ev.getY(idx) - downY
+                            if (kotlin.math.hypot(dx, dy) > slopPx) {
+                                travelled = true
+                                v.isPressed = false
+                            }
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.isPressed = false
+                    pointerId = -1
+                    if (!travelled) onTap()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    pointerId = -1
+                    travelled = true
                     true
                 }
                 else -> false
@@ -371,9 +526,14 @@ class LuxKeyboardService : InputMethodService() {
 
     private fun makeDeleteKey(weight: Float): Button {
         val b = baseButton("⌫", weight, special = true)
+        val swipeUpPx = dp(26).toFloat()
+        var pointerId = -1
+        var downY = 0f
         b.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    pointerId = ev.getPointerId(0)
+                    downY = ev.y
                     v.isPressed = true
                     feedback(v)
                     doBackspace()
@@ -387,8 +547,22 @@ class LuxKeyboardService : InputMethodService() {
                     uiHandler.postDelayed(r, 400)
                     true
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    // An upward swipe off the key stops the repeat — the
+                    // stroke became a gesture, not a held delete.
+                    if (pointerId >= 0) {
+                        val idx = ev.findPointerIndex(pointerId)
+                        if (idx >= 0 && downY - ev.getY(idx) > swipeUpPx) {
+                            v.isPressed = false
+                            stopDeleteRepeat()
+                            pointerId = -1
+                        }
+                    }
+                    true
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     v.isPressed = false
+                    pointerId = -1
                     stopDeleteRepeat()
                     true
                 }
@@ -444,7 +618,7 @@ class LuxKeyboardService : InputMethodService() {
         } else {
             board.setBackgroundColor(colBoard)
         }
-        board.setPadding(dp(4), dp(6), dp(4), dp(8))
+        board.setPadding(dp(4), dp(6), dp(4), dp(4))
 
         // Toolbar row (Gboard-style, working functions only): clipboard,
         // kaomoji, voice input, hide keyboard, settings.
@@ -503,7 +677,83 @@ class LuxKeyboardService : InputMethodService() {
         container.orientation = LinearLayout.VERTICAL
         board.addView(container)
         pageContainer = container
+
+        // Space strip: an invisible extension of the spacebar living in
+        // the navigation-inset zone under the bottom row. Its middle
+        // segment mirrors the bottom row's weights, so the spacebar's hit
+        // area continues down to the very bottom of the board — low taps
+        // that used to land on the system gesture strip now type a space.
+        // It is a makeKey with no face and no gesture-strip guard; its
+        // swipe tracking undoes the space if the stroke turns out to be
+        // the home gesture.
+        val strip = LinearLayout(this)
+        strip.orientation = LinearLayout.HORIZONTAL
+        strip.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(16)
+        )
+        val leftSpacer = View(this)
+        leftSpacer.layoutParams = LinearLayout.LayoutParams(0, 1, 3.4f)
+        val rightSpacer = View(this)
+        rightSpacer.layoutParams = LinearLayout.LayoutParams(0, 1, 2.2f)
+        val stripSpace = makeKey(
+            "", 3.6f, special = true,
+            onDown = { tapSpace() },
+            onCancel = { undoSpace() },
+            guardStrip = false
+        )
+        stripSpace.background = null
+        val stripLp = stripSpace.layoutParams as LinearLayout.LayoutParams
+        stripLp.height = LinearLayout.LayoutParams.MATCH_PARENT
+        stripLp.setMargins(0, 0, 0, 0)
+        strip.addView(leftSpacer)
+        strip.addView(stripSpace)
+        strip.addView(rightSpacer)
+        board.addView(strip)
+        stripRow = strip
+        stripLeft = leftSpacer
+        stripRight = rightSpacer
+        updateStripHeight()
+
+        // Learn the navigation-bar inset and pad the board by it: the
+        // strip (and so the whole bottom row above it) grows by exactly
+        // the gesture/3-button bar's height, on every nav setup. When the
+        // IME window already sits above the bar, the inset arrives as 0
+        // and the strip keeps its small default height.
+        board.setOnApplyWindowInsetsListener { _, insets ->
+            val bottom = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+            } else {
+                @Suppress("DEPRECATION") insets.systemWindowInsetBottom
+            }
+            if (bottom != navInsetPx) {
+                navInsetPx = bottom
+                updateStripHeight()
+            }
+            insets
+        }
         return board
+    }
+
+    /** Strip height = nav inset + a small lip (or a small default pre-insets). */
+    private fun updateStripHeight() {
+        val row = stripRow ?: return
+        val lp = row.layoutParams as? LinearLayout.LayoutParams ?: return
+        val h = if (navInsetPx > 0) navInsetPx + dp(6) else dp(16)
+        if (lp.height != h) {
+            lp.height = h
+            row.layoutParams = lp
+        }
+    }
+
+    /** Keep the strip's space segment aligned under the real spacebar. */
+    private fun updateStripWeights() {
+        val (l, r) = when (page) {
+            Page.LETTERS, Page.SYMBOLS -> 3.4f to 2.2f
+            Page.KAOMOJI, Page.CLIPBOARD -> 1.4f to 1.5f
+        }
+        (stripLeft?.layoutParams as? LinearLayout.LayoutParams)?.weight = l
+        (stripRight?.layoutParams as? LinearLayout.LayoutParams)?.weight = r
+        stripRow?.requestLayout()
     }
 
     private fun showPage(p: Page) {
@@ -516,6 +766,7 @@ class LuxKeyboardService : InputMethodService() {
             Page.KAOMOJI -> buildKaomojiPage(container)
             Page.CLIPBOARD -> buildClipboardPage(container)
         }
+        updateStripWeights()
         refreshShiftLabels()
         applySuggestions()
     }
@@ -527,7 +778,8 @@ class LuxKeyboardService : InputMethodService() {
             onDown = { commitLetter(ch) },
             onLongPress = if (hint != null) {
                 { replaceLastWith(hint.toString()) }
-            } else null
+            } else null,
+            onCancel = { undoOneChar() }
         )
         b.tag = KeyTag(ch, hint)
         letterButtons.add(b)
@@ -545,7 +797,8 @@ class LuxKeyboardService : InputMethodService() {
                     hintLabel(d.toString(), hint), 1f,
                     textSizeSp = 17f, heightDp = 48,
                     onDown = { commitRaw(d.toString()) },
-                    onLongPress = { replaceLastWith(hint.toString()) }
+                    onLongPress = { replaceLastWith(hint.toString()) },
+                    onCancel = { undoOneChar() }
                 )
             )
         }
@@ -585,28 +838,51 @@ class LuxKeyboardService : InputMethodService() {
             rowOf(
                 makeKey("?123", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.SYMBOLS) }),
                 makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f, onDown = { showPage(Page.KAOMOJI) }),
-                makeKey(",", 0.8f, onDown = { commitSeparator(",") }),
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
-                makeKey(".", 0.8f, onDown = { commitSeparator(".") }),
+                separatorKey(",", leftNeighbor = true) { commitSeparator(it) },
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
+                separatorKey(".", leftNeighbor = false) { commitSeparator(it) },
                 makeKey("⏎", 1.4f, special = true, onDown = { tapEnter() })
             )
         )
     }
 
+    /**
+     * Comma / period with a spacebar annex: a tap landing on the inner
+     * part of the key — the edge nearest the spacebar, where his missed
+     * space taps actually land — types a space instead of punctuation.
+     * The outer part still types the punctuation itself. A stroke that
+     * turns into a swipe undoes whichever of the two the tap committed.
+     */
+    private fun separatorKey(
+        sep: String,
+        leftNeighbor: Boolean,
+        commit: (String) -> Unit
+    ): Button {
+        var asSpace = false
+        return makeKey(
+            sep, 0.8f,
+            onDownAt = { x, w ->
+                asSpace = if (leftNeighbor) x > w * 0.6f else x < w * 0.4f
+                if (asSpace) tapSpace() else commit(sep)
+            },
+            onCancel = { if (asSpace) undoSpace() else undoOneChar() }
+        )
+    }
+
     private fun buildSymbolsPage(container: LinearLayout) {
         val digits = "1234567890".map { ch ->
-            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) })
+            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() })
         }.toTypedArray()
         container.addView(rowOf(*digits))
 
         val symRow2 = "@#\$%&*+-()".map { ch ->
-            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) })
+            makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() })
         }.toTypedArray()
         container.addView(rowOf(*symRow2))
 
         val row3 = ArrayList<View>()
         for (ch in listOf('!', '"', '\'', ':', ';', '/', '?')) {
-            row3.add(makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }))
+            row3.add(makeKey(ch.toString(), 1f, onDown = { commitRaw(ch.toString()) }, onCancel = { undoOneChar() }))
         }
         row3.add(makeDeleteKey(1.5f))
         container.addView(rowOf(*row3.toTypedArray()))
@@ -615,9 +891,9 @@ class LuxKeyboardService : InputMethodService() {
             rowOf(
                 makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
                 makeKey("(ᵔᴥᵔ)", 1.2f, special = true, textSizeSp = 15f, onDown = { showPage(Page.KAOMOJI) }),
-                makeKey(",", 0.8f, onDown = { commitRaw(",") }),
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
-                makeKey(".", 0.8f, onDown = { commitRaw(".") }),
+                separatorKey(",", leftNeighbor = true) { commitRaw(it) },
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
+                separatorKey(".", leftNeighbor = false) { commitRaw(it) },
                 makeKey("⏎", 1.4f, special = true, onDown = { tapEnter() })
             )
         )
@@ -658,7 +934,7 @@ class LuxKeyboardService : InputMethodService() {
             for (j in 0 until 2) {
                 if (i + j < faces.size) {
                     val face = faces[i + j]
-                    rowFaces.add(makeKey(face, 1f, textSizeSp = 17f, onDown = { insertKaomoji(face) }))
+                    rowFaces.add(makeTapKey(face, 1f, textSizeSp = 17f, onTap = { insertKaomoji(face) }))
                 }
             }
             grid.addView(rowOf(*rowFaces.toTypedArray()))
@@ -670,7 +946,7 @@ class LuxKeyboardService : InputMethodService() {
         container.addView(
             rowOf(
                 makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
                 makeDeleteKey(1.5f)
             )
         )
@@ -689,7 +965,7 @@ class LuxKeyboardService : InputMethodService() {
             return
         }
         for (face in list) {
-            val b = makeKey(face, 0f, textSizeSp = 16f, onDown = { insertKaomoji(face) })
+            val b = makeTapKey(face, 0f, textSizeSp = 16f, onTap = { insertKaomoji(face) })
             val lp = b.layoutParams as LinearLayout.LayoutParams
             lp.width = LinearLayout.LayoutParams.WRAP_CONTENT
             b.minWidth = dp(64)
@@ -756,7 +1032,7 @@ class LuxKeyboardService : InputMethodService() {
         container.addView(
             rowOf(
                 makeKey("ABC", 1.4f, special = true, textSizeSp = 16f, onDown = { showPage(Page.LETTERS) }),
-                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }),
+                makeKey("L U X", 3.6f, special = true, textSizeSp = 14f, onDown = { tapSpace() }, onCancel = { undoSpace() }),
                 makeDeleteKey(1.5f)
             )
         )
@@ -839,6 +1115,36 @@ class LuxKeyboardService : InputMethodService() {
         scheduleSuggestions()
     }
 
+    /**
+     * Swipe-cancel undo: remove exactly the one character a tap committed,
+     * keeping the local mirror/tail in step. Used when a stroke that began
+     * as a tap turns into an upward swipe — the tap never really happened.
+     */
+    private fun undoOneChar() {
+        val ic = currentInputConnection ?: return
+        ic.deleteSurroundingText(1, 0)
+        mirrorDropLast()
+        tailDropLast()
+        scheduleSuggestions()
+    }
+
+    /** Undo a space tap, including the double-space ". " conversion. */
+    private fun undoSpace() {
+        if (!spaceTapConverted) {
+            undoOneChar()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        // The tap deleted a space and committed ". " — put the space back.
+        ic.deleteSurroundingText(2, 0)
+        tailDrop(2)
+        ic.commitText(" ", 1)
+        tailAppend(" ")
+        mirrorClear()
+        spaceTapConverted = false
+        scheduleSuggestions()
+    }
+
     /** Long-press on a hinted key: swap the just-typed character for the hint symbol. */
     private fun replaceLastWith(s: String) {
         val ic = currentInputConnection ?: return
@@ -881,11 +1187,13 @@ class LuxKeyboardService : InputMethodService() {
             tailAppend(". ")
             mirrorClear()
             pendingLearnWord = null
+            spaceTapConverted = true
         } else {
             learnCurrentWord()
             ic.commitText(" ", 1)
             tailAppend(" ")
             mirrorClear()
+            spaceTapConverted = false
         }
         lastSpaceMs = now
         maybeAutoShift()
